@@ -161,7 +161,9 @@ pub fn conv_2d_into<
             && INPUT_CHANS % 16 == 0
             && aligned16(pixels.as_ptr())
             && aligned16(filters.buffer[0].as_slice().as_ptr());
-        if T::SIMD && !simd && FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS <= PATCH {
+        // Patch only for real kernels: a 1x1 over a few channels is 3-8 MACs an output, less
+        // than building the padded patch (Nano-U's 1x1 3->4 and 4->1 ran 1.2-1.9x slower).
+        if T::SIMD && !simd && FILTERS_ROWS * FILTERS_COLS > 1 && FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS <= PATCH {
             conv_patch(output, input, filters, &requant, (pad_rows, pad_cols), options.strides);
             #[cfg(feature = "profiling")]
             crate::profile::record(crate::profile::OP_CONV, _prof_start);
@@ -175,10 +177,10 @@ pub fn conv_2d_into<
                 && r0 as usize + FILTERS_ROWS <= INPUT_ROWS
                 && c0 as usize + FILTERS_COLS <= INPUT_COLS;
             let border: [Aligned16<[[T; INPUT_CHANS]; FILTERS_ROWS]>; FILTERS_COLS];
-            let cols: [&[T]; FILTERS_COLS] = if inside {
+            let cols: [&[[T; INPUT_CHANS]]; FILTERS_COLS] = if inside {
                 array::from_fn(|kc| {
                     let start = (c0 as usize + kc) * INPUT_ROWS + r0 as usize;
-                    pixels[start..start + FILTERS_ROWS].as_flattened()
+                    &pixels[start..start + FILTERS_ROWS]
                 })
             } else {
                 // Border pixel: its columns copied, taps on padding set to the zero point.
@@ -192,20 +194,28 @@ pub fn conv_2d_into<
                         }
                     }))
                 });
-                array::from_fn(|kc| border[kc].0.as_flattened())
+                array::from_fn(|kc| &border[kc].0[..])
             };
             let mut acc = [0i32; FILTERS_BATCHES];
             if simd {
-                let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr());
+                let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
                 // SAFETY: `simd` checked the SIMD unit, 16-byte aligned input and filters
                 // and channels a multiple of 16, so every run (input, border copy, filter)
                 // is aligned, FILTERS_ROWS * INPUT_CHANS long, and in bounds; the filters
                 // are contiguous (no skip).
                 let first = filters.buffer[0].as_slice().as_flattened().as_ptr();
                 unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+            } else if FILTERS_ROWS * FILTERS_COLS == 1 {
+                // 1x1: one flat run. Measured faster here than Mac::mac's fixed-length loop
+                // (17 and 33 channels 40-44 vs 58-74 ns per MAC).
+                let x = cols[0].as_flattened();
+                for (b, a) in acc.iter_mut().enumerate() {
+                    let w = filters.buffer[b].as_slice().as_flattened();
+                    *a = x.iter().zip(w).map(|(p, q)| i32::from_subset(p) * i32::from_subset(q)).sum();
+                }
             } else {
                 for (b, a) in acc.iter_mut().enumerate() {
-                    *a = T::mac(&cols, filters.buffer[b].as_slice().as_flattened());
+                    *a = T::mac(&cols, filters.buffer[b].as_slice());
                 }
             }
             requant.apply_all(&acc)

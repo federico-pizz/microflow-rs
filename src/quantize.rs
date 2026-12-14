@@ -93,7 +93,7 @@ fn rounding_divide_by_pot(x: i32, exponent: i32) -> i32 {
     if exponent == 0 {
         return x;
     }
-    let mask = (1i32 << exponent) - 1;
+    let mask = (1i32 << exponent).wrapping_sub(1); // exponent 31: i32::MAX, as release wraps
     let remainder = x & mask;
     let threshold = (mask >> 1) + i32::from(x < 0);
     (x >> exponent) + i32::from(remainder > threshold)
@@ -300,6 +300,10 @@ mod tests {
             // extremes too: accumulators near the i32 limits
             let acc = if i % 10 == 0 { next() } else { next() >> (next() as u32 % 24) };
             let (offset, zero_point) = (next() >> 16, (next() >> 24) as i8);
+            // the reference overflows (UB in TFLite) when acc + offset, shifted left, leaves i32
+            if acc.checked_add(offset).and_then(|v| v.checked_mul(1 << shift.max(0))).is_none() {
+                continue;
+            }
             let rq = Requant::<1>::new([offset], 1, &[multiplier], &[shift], zero_point, FusedActivation::Relu, 0i8);
             let want = saturating_cast::<i8>(
                 multiply_by_quantized_multiplier(acc + offset, multiplier, shift) + i32::from(zero_point),

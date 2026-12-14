@@ -19,16 +19,23 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// Whether [`Mac::mac_simd`] is available on this target.
     const SIMD: bool = false;
 
-    /// `sum_k sum_i cols[k][i] * filter[k * n + i]`, with `n = cols[k].len()`.
+    /// `sum_k sum_r cols[k][r] . filter[k * rows + r]`, with `rows = cols[k].len()`: runs of
+    /// pixels of C channels. C is a constant so the channel loop has a fixed length (over
+    /// flattened runs of runtime length it ran 0.7-0.8x the old kernel for 15-33 channels).
     #[inline(always)]
-    fn mac(cols: &[&[Self]], filter: &[Self]) -> i32 {
-        let n = cols[0].len();
+    fn mac<const C: usize>(cols: &[&[[Self; C]]], filter: &[[Self; C]]) -> i32 {
+        let rows = cols[0].len();
         cols.iter()
-            .zip(filter.chunks_exact(n))
-            .map(|(c, f)| {
-                c.iter()
+            .zip(filter.chunks_exact(rows))
+            .map(|(col, f)| {
+                col.iter()
                     .zip(f)
-                    .map(|(x, w)| i32::from_subset(x) * i32::from_subset(w))
+                    .map(|(x, w)| {
+                        x.iter()
+                            .zip(w)
+                            .map(|(a, b)| i32::from_subset(a) * i32::from_subset(b))
+                            .sum::<i32>()
+                    })
                     .sum::<i32>()
             })
             .sum()
@@ -209,8 +216,9 @@ mod tests {
 
     #[test]
     fn mac_sums_columns() {
-        let filter = [1i8, 1, 1, -1, 2, 3];
-        // column 0 against filter[0..3]: 1 - 2 + 3 = 2; column 1 against filter[3..6]: -4 + 10 + 0 = 6
-        assert_eq!(i8::mac(&[&[1, -2, 3], &[4, 5, 0]], &filter), 8);
+        // two columns of two 3-channel pixels; filter column-major (column 0's pixels first)
+        let filter = [[1i8, 1, 1], [-1, 2, 3], [0, 1, 0], [2, 0, -1]];
+        // column 0: (1 - 2 + 3) + (-4 + 10 + 0) = 8; column 1: (0 + 7 + 0) + (2 + 0 - 1) = 8
+        assert_eq!(i8::mac(&[&[[1, -2, 3], [4, 5, 0]], &[[9, 7, 9], [1, 3, 1]]], &filter), 16);
     }
 }

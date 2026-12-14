@@ -550,20 +550,20 @@ fn build_pingpong_body(
         let zero_ident = format_ident!("zero_buf_{}", step_no);
         let call = step.br_call(&src_ident, &out_ident);
         consts.extend(step.br_consts());
-        // A compile-time `Buf` already tagged to the destination variant and
-        // holding an all-zero tensor, stored in rodata. Re-tagging `dst` by
-        // copying this const (rather than building a zero tensor and an enum
-        // wrapper on the stack) avoids any large stack temporary per step.
+        // A compile-time all-zero tensor of the destination's shape. Re-tagging `dst` with
+        // it (rather than building a zero tensor and an enum wrapper on the stack) avoids
+        // any large stack temporary per step. The const is the payload alone: all zero
+        // bytes, so the store is a memset; a whole `Buf` const carries the variant's tag,
+        // lands in flash and is copied from there (~1 ms per 38 KB).
         consts.extend(quote! {
-            const #zero_ident: Buf = Buf::#dst_variant(
+            const #zero_ident: microflow::tensor::Tensor4D<#input_type, 1, #dr, #dc, #dch, 1> =
                 microflow::tensor::Tensor4D::new(
                     [nalgebra::Matrix::from_array_storage(nalgebra::ArrayStorage(
                         [[[0 as #input_type; #dch]; #dr]; #dc],
                     ))],
                     [0f32],
                     [0 as #input_type],
-                ),
-            );
+                );
         });
         // Re-tag `dst` from the const, then fill that payload in place via the
         // op's `*_into` variant. Keeping the only large storage inside the two
@@ -577,7 +577,12 @@ fn build_pingpong_body(
                     Buf::#src_variant(t) => t,
                     _ => ::core::unreachable!(),
                 };
-                *dst = #zero_ident;
+                // Re-tag only when the variant changes (the op overwrites the whole payload).
+                // shortcut: the re-tag still zeroes the payload (a memset, ~0.1 ms per
+                // 38 KB); a tag-only write would make it free but needs unsafe.
+                if !::core::matches!(dst, Buf::#dst_variant(_)) {
+                    *dst = Buf::#dst_variant(#zero_ident);
+                }
                 let #out_ident = match dst {
                     Buf::#dst_variant(t) => t,
                     _ => ::core::unreachable!(),

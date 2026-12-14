@@ -73,3 +73,7 @@ exclude = ["examples"]
 
 [profile.release]
 lto = true
+
+[lints.rust]
+# esp32s3ops: the ESP32-S3's extra instructions (its SIMD unit); unknown to host rustc.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_feature, values("esp32s3ops"))'] }

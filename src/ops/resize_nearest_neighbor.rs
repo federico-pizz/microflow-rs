@@ -79,6 +79,7 @@ pub fn resize_nearest_neighbor_into<
     output.scale = output_scale;
     output.zero_point = output_zero_point;
     let buffer = &mut output.buffer[0];
+    let same_quantization = input.scale[0] == output_scale[0] && input.zero_point[0] == output_zero_point[0];
     for c in 0..OUTPUT_COLS {
         for r in 0..OUTPUT_ROWS {
             // Calculate the corresponding row and column in the input tensor
@@ -105,10 +106,15 @@ pub fn resize_nearest_neighbor_into<
             // constants.0 and constants.1 are finite by construction; p is an
             // integer cast to f32, so the product is always finite — no NaN/inf
             // guard needed.
-            buffer[(r, c)] = array::from_fn(|i| {
-                let p = f32::from_subset(&input.buffer[0][(nearest_r, nearest_c)][i]);
-                T::from_superset_unchecked(&roundf(constants.0 * p + constants.1))
-            });
+            // Same quantization in and out: the requantization is the identity, copy the pixel.
+            buffer[(r, c)] = if same_quantization {
+                input.buffer[0][(nearest_r, nearest_c)]
+            } else {
+                array::from_fn(|i| {
+                    let p = f32::from_subset(&input.buffer[0][(nearest_r, nearest_c)][i]);
+                    T::from_superset_unchecked(&roundf(constants.0 * p + constants.1))
+                })
+            };
         }
     }
 

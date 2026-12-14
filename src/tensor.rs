@@ -14,6 +14,14 @@ pub enum TensorViewPadding {
     Valid,
 }
 
+/// "Same" padding before the first row (or column), as TFLite computes it: the total padding
+/// is split with the odd pixel after, so with stride 2 on an even size it is 0 before (not
+/// `(view - 1) / 2`, which only holds for stride 1).
+pub(crate) fn same_pad_before(len: usize, view: usize, stride: usize) -> usize {
+    let out = len.div_ceil(stride);
+    ((out - 1) * stride + view).saturating_sub(len) / 2
+}
+
 /// Represents the tensor view, i.e., the input region extracted from the tensor.
 pub struct TensorView<T: Quantized, const ROWS: usize, const COLS: usize, const CHANS: usize> {
     pub buffer: Buffer2D<[T; CHANS], ROWS, COLS>,
@@ -23,7 +31,9 @@ pub struct TensorView<T: Quantized, const ROWS: usize, const COLS: usize, const 
 
 /// Represents a quantized 2-dimensional tensor.
 /// The tensor is composed by a 2-dimensional matrix.
+/// 16-byte aligned, buffer first: the ESP32-S3's SIMD loads need 16-byte aligned data.
 #[derive(Debug, Clone, PartialEq)]
+#[repr(C, align(16))]
 pub struct Tensor2D<T: Quantized, const ROWS: usize, const COLS: usize, const QUANTS: usize> {
     pub buffer: Buffer2D<T, ROWS, COLS>,
     pub scale: [f32; QUANTS],
@@ -32,7 +42,10 @@ pub struct Tensor2D<T: Quantized, const ROWS: usize, const COLS: usize, const QU
 
 /// Represents a quantized 4-dimensional tensor.
 /// The tensor is composed by a series of batches containing matrices with multiple channels.
+/// 16-byte aligned, buffer first: with channels a multiple of 16, every pixel's channels and
+/// every filter tap start on a 16-byte boundary, as the ESP32-S3's SIMD loads need.
 #[derive(Debug, Clone, PartialEq)]
+#[repr(C, align(16))]
 pub struct Tensor4D<
     T: Quantized,
     const BATCHES: usize,
@@ -189,8 +202,10 @@ impl<
         TensorView {
             buffer: Buffer2D::from_fn(|m, n| match padding {
                 TensorViewPadding::Same => {
-                    // Compute the index shift based on the view dimensions
-                    let shift = ((VIEW_ROWS - 1) / 2, (VIEW_COLS - 1) / 2);
+                    let shift = (
+                        same_pad_before(ROWS, VIEW_ROWS, strides.0),
+                        same_pad_before(COLS, VIEW_COLS, strides.1),
+                    );
                     let index = (
                         // If the calculated index falls within the tensor bounds, keep it
                         if let Some(x) = (strides.0 * focus.0 + m).checked_sub(shift.0) {
@@ -398,6 +413,22 @@ mod tests {
         assert_eq!(view.buffer, TENSOR_4D_VIEW_BUFFER);
         assert_eq!(view.mask, TENSOR_4D_VIEW_MASK);
         assert_eq!(view.len, TENSOR_4D_VIEW_LEN);
+    }
+
+    #[test]
+    fn tensor_4d_view_same_stride_2() {
+        // TFLite "same" padding with stride 2 on an even size: 0 before, 1 after.
+        let tensor: Tensor4D<i8, 1, 4, 4, 1, 1> = Tensor4D::new(
+            [Buffer2D::from_fn(|r, c| [(4 * r + c) as i8])],
+            [1.],
+            [0],
+        );
+        let first: TensorView<i8, 3, 3, 1> = tensor.view((0, 0), 0, TensorViewPadding::Same, (2, 2));
+        assert_eq!(first.buffer[(0, 0)], [0]);
+        assert_eq!(first.len, 9);
+        let last: TensorView<i8, 3, 3, 1> = tensor.view((1, 1), 0, TensorViewPadding::Same, (2, 2));
+        assert_eq!(last.buffer[(0, 0)], [10]);
+        assert_eq!(last.len, 4);
     }
 
     #[test]

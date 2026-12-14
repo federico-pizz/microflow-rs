@@ -5,6 +5,7 @@
 //! A robust and efficient TinyML inference engine for embedded systems.
 
 #![no_std]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub use microflow_macros::*;
 
@@ -16,4 +17,5 @@ pub mod ops;
 #[cfg(feature = "profiling")]
 pub mod profile;
 pub mod quantize;
+pub mod simd;
 pub mod tensor;

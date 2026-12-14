@@ -99,9 +99,224 @@ fn rounding_divide_by_pot(x: i32, exponent: i32) -> i32 {
     (x >> exponent) + i32::from(remainder > threshold)
 }
 
+/// Requantization of a layer's i32 accumulators to `T`, per output channel, with everything
+/// that does not depend on the accumulator folded once per layer: the bias and the input
+/// zero-point correction, the multiplier, the shifts, the output zero point and the fused
+/// activation as one clamp. Same result as [`multiply_by_quantized_multiplier`], plus the
+/// output zero point, [`saturating_cast`] and the activation.
+pub struct Requant<const N: usize> {
+    ch: [Channel; N],
+    /// Every channel takes the fast path for any accumulator the layer can produce.
+    all_fast: bool,
+    output_zero_point: i32,
+    low: i32,
+    high: i32,
+}
+
+/// One channel's constants, together: one base pointer and small offsets reach them all
+/// (as separate arrays each field needed its own address computation).
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Channel {
+    offset: i32,
+    multiplier: i32,
+    /// TFLite's shift: left if positive, right if negative.
+    shift: i32,
+    /// The fast path's bound on `|acc + offset|`: 2^29, or 0 when the shift rules it out.
+    limit: u32,
+    /// The fast path's rounding bias 2^e and final shift e + 1, e = -shift.
+    bias: i32,
+    fast_shift: u32,
+}
+
+// `Requant::fast_xtensa` reads the records by offset.
+const _: () = assert!(
+    size_of::<Channel>() == 32
+        && core::mem::offset_of!(Channel, offset) == 0
+        && core::mem::offset_of!(Channel, multiplier) == 4
+        && core::mem::offset_of!(Channel, bias) == 16
+        && core::mem::offset_of!(Channel, fast_shift) == 20
+);
+
+impl<const N: usize> Requant<N> {
+    /// `offset[c]` is added to channel `c`'s accumulator first (bias minus the input
+    /// zero-point term); `multiplier`/`shift` hold one value per channel or one for all.
+    /// `taps` is the products per accumulator (kernel area times input channels).
+    pub fn new<T: Quantized>(
+        offset: [i32; N],
+        taps: usize,
+        multiplier: &[i32],
+        shift: &[i32],
+        output_zero_point: T,
+        activation: crate::activation::FusedActivation,
+        relu6_max: T,
+    ) -> Self {
+        use crate::activation::FusedActivation;
+        let per_channel = |v: &[i32], c: usize| v.get(c).copied().unwrap_or(v[0]);
+        let zero_point = i32::from_subset(&output_zero_point);
+        let (min, max) = (i32::from_subset(&T::min_value()), i32::from_subset(&T::max_value()));
+        let (low, high) = match activation {
+            FusedActivation::None => (min, max),
+            FusedActivation::Relu => (zero_point, max),
+            FusedActivation::Relu6 => (zero_point, max.min(i32::from_subset(&relu6_max))),
+        };
+        let ch = core::array::from_fn(|c| {
+            let (multiplier, shift) = (per_channel(multiplier, c), per_channel(shift, c));
+            let e = -shift;
+            let fast = (1..=29).contains(&e);
+            Channel {
+                offset: offset[c],
+                multiplier,
+                shift,
+                limit: if fast { 1 << 29 } else { 0 },
+                bias: if fast { 1 << e } else { 0 },
+                fast_shift: if fast { e as u32 + 1 } else { 0 },
+            }
+        });
+        // |acc| <= taps * 2^16 (a product of two 8-bit values stays below 2^16).
+        let acc_bound = (taps as i64) << 16;
+        let all_fast = ch
+            .iter()
+            .all(|c: &Channel| c.limit != 0 && acc_bound + i64::from(c.offset).abs() < 1 << 29);
+        Self { ch, all_fast, output_zero_point: zero_point, low, high }
+
+    }
+
+    /// Channel `c`'s output for accumulator `acc`.
+    #[inline(always)]
+    pub fn apply<T: Quantized>(&self, c: usize, acc: i32) -> T {
+        let ch = &self.ch[c];
+        let x = acc + ch.offset;
+        let y = if x.unsigned_abs() < ch.limit { fast(ch, x) } else { requant_exact(x, ch.multiplier, ch.shift) };
+        self.finish(y)
+    }
+
+    /// One pixel: every channel's output. When the layer's accumulator bound keeps every
+    /// channel in the fast path's range, no per-output range check.
+    #[inline(always)]
+    pub fn apply_all<T: Quantized>(&self, acc: &[i32; N]) -> [T; N] {
+        #[cfg(target_arch = "xtensa")]
+        if self.all_fast && size_of::<T>() == 1 && N > 0 {
+            return self.fast_xtensa(acc);
+        }
+        if self.all_fast {
+            core::array::from_fn(|c| self.finish(fast(&self.ch[c], acc[c] + self.ch[c].offset)))
+        } else {
+            core::array::from_fn(|c| self.apply(c, acc[c]))
+        }
+    }
+
+    /// The all-fast loop of [`Requant::apply_all`], scheduled by hand: LLVM's version took 41
+    /// cycles an output (address arithmetic, loads and the multiply used at once). Same
+    /// formula as [`fast`], then the zero point, the clamp and a byte store.
+    #[cfg(target_arch = "xtensa")]
+    #[inline(always)]
+    fn fast_xtensa<T: Quantized>(&self, acc: &[i32; N]) -> [T; N] {
+        let mut out = core::mem::MaybeUninit::<[T; N]>::uninit();
+        // SAFETY: reads N accumulators and N channel records (32 bytes each: offset at 0,
+        // multiplier 4, bias 16, fast_shift 20), writes N bytes to `out`, which is N one-byte
+        // T (the caller checked the size): all of it. The clamp keeps every value within T,
+        // and its low byte is the T. LOOPNEZ: see `crate::simd`, nothing else loops in here.
+        unsafe {
+            core::arch::asm!(
+                "loopnez {n}, 2f",
+                "l32i.n {x}, {acc}, 0",
+                "l32i.n {t}, {ch}, 0",
+                "l32i.n {m}, {ch}, 4",
+                "l32i {b}, {ch}, 16",
+                "add.n {x}, {x}, {t}",
+                "l32i {t}, {ch}, 20",
+                "slli {x}, {x}, 2",
+                "mulsh {x}, {x}, {m}",
+                "ssr {t}",
+                "addi.n {acc}, {acc}, 4",
+                "addi {ch}, {ch}, 32",
+                "addi.n {x}, {x}, 1",
+                "srai {m}, {x}, 31",
+                "add.n {x}, {x}, {b}",
+                "addx2 {x}, {m}, {x}",
+                "sra {x}, {x}",
+                "add.n {x}, {x}, {zp}",
+                "max {x}, {x}, {low}",
+                "min {x}, {x}, {high}",
+                "s8i {x}, {out}, 0",
+                "addi.n {out}, {out}, 1",
+                "2:",
+                n = in(reg) N,
+                acc = inout(reg) acc.as_ptr() => _,
+                ch = inout(reg) self.ch.as_ptr() => _,
+                out = inout(reg) out.as_mut_ptr() as *mut u8 => _,
+                zp = in(reg) self.output_zero_point,
+                low = in(reg) self.low,
+                high = in(reg) self.high,
+                x = out(reg) _,
+                t = out(reg) _,
+                m = out(reg) _,
+                b = out(reg) _,
+                options(nostack),
+            );
+            out.assume_init()
+        }
+    }
+
+    #[inline(always)]
+    fn finish<T: Quantized>(&self, y: i32) -> T {
+        T::from_superset_unchecked(&(y + self.output_zero_point).max(self.low).min(self.high))
+    }
+}
+
+/// TFLite's two roundings with one multiply, exact for |x| < 2^29, no left shift and
+/// 1 <= e <= 29 (e = -shift). Its doubling high multiply is floor((x * m + 2^30) / 2^31) =
+/// floor((F + 1) / 2) with F = floor(x * m / 2^30), the high word of (4x) * m. Its rounding
+/// divide by 2^e (ties away from zero) is floor((d + 2^(e-1) - [d < 0]) / 2^e). Nested floors
+/// merge: y = floor((s + 2^e - 2 [s < 0]) / 2^(e+1)), s = F + 1, no overflow in range.
+#[inline(always)]
+fn fast(ch: &Channel, x: i32) -> i32 {
+    let s = ((i64::from(x << 2) * i64::from(ch.multiplier)) >> 32) as i32 + 1;
+    (s + 2 * (s >> 31) + ch.bias) >> ch.fast_shift
+}
+
+/// [`Requant::apply`] outside its fast path's range (never, for the int8 layers seen so far).
+#[cold]
+#[inline(never)]
+fn requant_exact(x: i32, multiplier: i32, shift: i32) -> i32 {
+    multiply_by_quantized_multiplier(x, multiplier, shift)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requant_matches_multiply_by_quantized_multiplier() {
+        use crate::activation::FusedActivation;
+        let mut x: u32 = 1;
+        let mut next = || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x as i32
+        };
+        for i in 0..200_000 {
+            let (multiplier, shift) = quantize_multiplier_for_test(next());
+            // extremes too: accumulators near the i32 limits
+            let acc = if i % 10 == 0 { next() } else { next() >> (next() as u32 % 24) };
+            let (offset, zero_point) = (next() >> 16, (next() >> 24) as i8);
+            let rq = Requant::<1>::new([offset], 1, &[multiplier], &[shift], zero_point, FusedActivation::Relu, 0i8);
+            let want = saturating_cast::<i8>(
+                multiply_by_quantized_multiplier(acc + offset, multiplier, shift) + i32::from(zero_point),
+            )
+            .max(zero_point);
+            assert_eq!(rq.apply::<i8>(0, acc), want);
+            // apply_all, fast throughout when the layer's bound allows (288 taps: a 3x3x32 conv)
+            let rq = Requant::<1>::new([offset], 288, &[multiplier], &[shift], zero_point, FusedActivation::Relu, 0i8);
+            let small = acc % (288 << 14);
+            assert_eq!(rq.apply_all::<i8>(&[small]), [rq.apply::<i8>(0, small)]);
+        }
+    }
+
+    /// A Q0.31 multiplier in [2^30, 2^31) and a shift in -31..=2, as the macro produces.
+    fn quantize_multiplier_for_test(r: i32) -> (i32, i32) {
+        ((1 << 30) + (r as u32 >> 2) as i32 % (1 << 30), (r % 34).abs() - 31)
+    }
 
     const VALUE: f32 = 1.;
     const SCALE: f32 = 0.2;

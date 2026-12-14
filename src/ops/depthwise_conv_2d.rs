@@ -4,8 +4,10 @@ use simba::scalar::SupersetOf;
 
 use crate::activation::{relu, relu6, FusedActivation};
 use crate::buffer::Buffer2D;
-use crate::quantize::{multiply_by_quantized_multiplier, quantize, saturating_cast, Quantized};
-use crate::tensor::{Tensor4D, TensorView, TensorViewPadding};
+use crate::ops::fill_pixels;
+use crate::quantize::{multiply_by_quantized_multiplier, quantize, saturating_cast, Quantized, Requant};
+use crate::simd::{aligned16, Aligned16, Mac};
+use crate::tensor::{same_pad_before, Tensor4D, TensorView, TensorViewPadding};
 
 pub struct DepthwiseConv2DOptions {
     pub fused_activation: FusedActivation,
@@ -30,7 +32,7 @@ pub fn depthwise_conv_2d<
     // weights and constants) be shared across the two cores under `multicore`.
     // All instantiated quantized types (`i8`, `u8`) are `Sync`, so this does not
     // restrict callers.
-    T: Quantized + Sync,
+    T: Quantized + Sync + Mac,
     const INPUT_ROWS: usize,
     const INPUT_COLS: usize,
     const INPUT_CHANS: usize,
@@ -96,7 +98,7 @@ pub fn depthwise_conv_2d_into<
     // weights and constants) be shared across the two cores under `multicore`.
     // All instantiated quantized types (`i8`, `u8`) are `Sync`, so this does not
     // restrict callers.
-    T: Quantized + Sync,
+    T: Quantized + Sync + Mac,
     const INPUT_ROWS: usize,
     const INPUT_COLS: usize,
     const INPUT_CHANS: usize,
@@ -125,105 +127,158 @@ pub fn depthwise_conv_2d_into<
     output.scale = output_scale;
     output.zero_point = output_zero_point;
 
-    // Per-output-pixel computation: the channel vector at output `(i, j)`. Shared
-    // by the single-core path and (under `multicore`) by both cores, each filling
-    // a disjoint band of output rows. It borrows only shared, immutable data, so
-    // it is `Sync` and safe to invoke concurrently.
-    let pixel = |i: usize, j: usize| -> [T; WEIGHTS_CHANS] {
-        // Extract the view using the view extraction algorithm
-        let view: TensorView<T, WEIGHTS_ROWS, WEIGHTS_COLS, INPUT_CHANS> =
-            input.view((i, j), 0, options.view_padding, options.strides);
-        // Perform the convolution for each input channel
-        array::from_fn(|c| {
-            let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
-            let input_zero_point = i32::from_subset(&input.zero_point[0]);
-            let output_zero_point_i32 = i32::from_subset(&output_zero_point[0]);
-            let weights_zero_point = i32::from_subset(
-                &weights
-                    .zero_point
-                    .get(c)
-                    .copied()
-                    .unwrap_or(weights.zero_point[0]),
-            );
-            // Single pass: accumulate MAC and per-channel view sum simultaneously
-            let (mac, view_sum_c) =
-                view.buffer
-                    .zip_fold(&weights.buffer[0], (0i32, 0i32), |acc, v, w| {
-                        let v_c = i32::from_subset(&v.get(c).copied().unwrap_or(v[0]));
-                        (acc.0 + v_c * i32::from_subset(&w[c]), acc.1 + v_c)
-                    });
-            let x = (mac, view_sum_c * weights_zero_point);
-            // Per-channel sum of the weights overlapping the (unpadded) input
-            // region; interior views reuse the precomputed sum, border views
-            // subtract the weights landing on padding.
-            let weights_sum_c = if view.len == WEIGHTS_ROWS * WEIGHTS_COLS {
-                constants.3[c]
+    // Fast path, symmetric weights (TFLite int8) and one output channel per input channel.
+    // Each tap reads one input pixel's channels in place; taps on padding read a run of the
+    // input zero point, which the precomputed `input_zero_point * weight_sum` term cancels
+    // exactly. On the ESP32-S3, 16 channels at a time go through the SIMD unit's 16-lane
+    // accumulator when the channels are a multiple of 16 and the tensors 16-byte aligned.
+    if INPUT_CHANS == WEIGHTS_CHANS && weights.zero_point.iter().all(|z| i32::from_subset(z) == 0) {
+        let (pad_rows, pad_cols) = match options.view_padding {
+            TensorViewPadding::Same => (
+                same_pad_before(INPUT_ROWS, WEIGHTS_ROWS, options.strides.0),
+                same_pad_before(INPUT_COLS, WEIGHTS_COLS, options.strides.1),
+            ),
+            TensorViewPadding::Valid => (0, 0),
+        };
+        let zero_point = input.zero_point[0];
+        let zero_run = Aligned16([zero_point; INPUT_CHANS]);
+        let input_zero_point = i32::from_subset(&zero_point);
+        let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
+        let requant = Requant::<WEIGHTS_CHANS>::new(
+            array::from_fn(|c| constants.0[c] - input_zero_point * constants.3[c]),
+            WEIGHTS_ROWS * WEIGHTS_COLS,
+            constants.1.as_slice(),
+            constants.2.as_slice(),
+            output_zero_point[0],
+            options.fused_activation,
+            relu6_max,
+        );
+        let pixels = input.buffer[0].as_slice();
+        let taps_w = weights.buffer[0].as_slice();
+        let simd = T::SIMD
+            && INPUT_CHANS % 16 == 0
+            && WEIGHTS_ROWS * WEIGHTS_COLS <= 25
+            && aligned16(pixels.as_ptr())
+            && aligned16(taps_w.as_ptr());
+        let pixel = |i: usize, j: usize| -> [T; WEIGHTS_CHANS] {
+            let r0 = (i * options.strides.0) as isize - pad_rows as isize;
+            let c0 = (j * options.strides.1) as isize - pad_cols as isize;
+            let inside = r0 >= 0
+                && c0 >= 0
+                && r0 as usize + WEIGHTS_ROWS <= INPUT_ROWS
+                && c0 as usize + WEIGHTS_COLS <= INPUT_COLS;
+            // Taps in the weights' order (column-major): kernel column, then row.
+            let taps: [[&[T; INPUT_CHANS]; WEIGHTS_ROWS]; WEIGHTS_COLS] = if inside {
+                let start = c0 as usize * INPUT_ROWS + r0 as usize;
+                array::from_fn(|kc| array::from_fn(|kr| &pixels[start + kc * INPUT_ROWS + kr]))
             } else {
-                constants.3[c]
-                    - weights.buffer[0].zip_fold(&view.mask, 0i32, |acc, w, m| {
-                        if m {
-                            acc
+                array::from_fn(|kc| {
+                    array::from_fn(|kr| {
+                        let (r, c) = (r0 + kr as isize, c0 + kc as isize);
+                        if r >= 0 && c >= 0 && (r as usize) < INPUT_ROWS && (c as usize) < INPUT_COLS {
+                            &pixels[c as usize * INPUT_ROWS + r as usize]
                         } else {
-                            acc + i32::from_subset(&w[c])
+                            &zero_run.0
                         }
                     })
+                })
             };
-            // Corrected integer accumulator: dot product with the input and weight
-            // zero points folded out, plus the integer bias.
-            let acc = x.0 - x.1 - input_zero_point * weights_sum_c
-                + view.len as i32 * input_zero_point * weights_zero_point
-                + constants.0[c];
-            // Requantize entirely in integer arithmetic, then add the output zero
-            // point and clamp to the quantized range.
-            let y = saturating_cast::<T>(
-                multiply_by_quantized_multiplier(
-                    acc,
-                    constants.1.get(c).copied().unwrap_or(constants.1[0]),
-                    constants.2.get(c).copied().unwrap_or(constants.2[0]),
-                ) + output_zero_point_i32,
-            );
-            // Apply the fused activation function (if any)
-            match options.fused_activation {
-                FusedActivation::None => y,
-                FusedActivation::Relu => relu(y, output_zero_point[0]),
-                FusedActivation::Relu6 => relu6(y, output_zero_point[0], relu6_max),
-            }
-        })
-    };
-
-    // Single-core: fill the caller-owned output buffer in place, row by row.
-    #[cfg(not(feature = "multicore"))]
-    {
-        let buffer = &mut output.buffer[0];
-        for j in 0..OUTPUT_COLS {
-            for i in 0..OUTPUT_ROWS {
-                buffer[(i, j)] = pixel(i, j);
-            }
-        }
-    }
-
-    // Dual-core: split the output rows across both cores, each writing its own
-    // disjoint band directly into the (already caller-owned) output buffer via a
-    // shared raw pointer. No extra output buffer is allocated — that is why this
-    // needs `buffer-reuse`: the destination already lives in a reused ping-pong
-    // slot, so the second core's band costs no additional stack. The join barrier
-    // in `parallel_for_rows` orders all writes before the result is read.
-    #[cfg(feature = "multicore")]
-    {
-        let base: crate::multicore::SharedRows<[T; WEIGHTS_CHANS]> =
-            crate::multicore::SharedRows(output.buffer[0].as_mut_slice().as_mut_ptr());
-        crate::multicore::parallel_for_rows(OUTPUT_ROWS, |r0, r1| {
-            // Capture the whole `SharedRows` (Copy, Sync), not the bare `*mut`.
-            let base = base;
-            for i in r0..r1 {
-                for j in 0..OUTPUT_COLS {
-                    // SAFETY: column-major index `j*OUTPUT_ROWS + i` is in bounds
-                    // (i < OUTPUT_ROWS, j < OUTPUT_COLS); the two cores cover
-                    // disjoint row bands, so writes never alias.
-                    unsafe { base.0.add(j * OUTPUT_ROWS + i).write(pixel(i, j)) };
+            let mut acc = [0i32; WEIGHTS_CHANS];
+            if simd {
+                let ptrs: [[*const T; WEIGHTS_ROWS]; WEIGHTS_COLS] =
+                    array::from_fn(|kc| array::from_fn(|kr| taps[kc][kr].as_ptr()));
+                for (g, lanes) in acc.chunks_exact_mut(16).enumerate() {
+                    // SAFETY: `simd` checked the SIMD unit, at most 25 taps, channels a
+                    // multiple of 16 and 16-byte aligned input and weights (so every pixel,
+                    // the zero run and every weight tap start 16-byte aligned); the group's
+                    // 16 channels are within the channels.
+                    unsafe {
+                        T::mac_lanes(
+                            ptrs.as_flattened(),
+                            16 * g,
+                            taps_w[0][16 * g..].as_ptr(),
+                            INPUT_CHANS,
+                            lanes.try_into().unwrap(),
+                        )
+                    };
+                }
+            } else {
+                for (tap, w) in taps.as_flattened().iter().zip(taps_w) {
+                    for c in 0..WEIGHTS_CHANS {
+                        acc[c] += i32::from_subset(&tap[c]) * i32::from_subset(&w[c]);
+                    }
                 }
             }
-        });
+            requant.apply_all(&acc)
+        };
+        fill_pixels(&mut output.buffer[0], pixel);
+    } else {
+        // Per-output-pixel computation: the channel vector at output `(i, j)`. Shared
+        // by the single-core path and (under `multicore`) by both cores, each filling
+        // a disjoint band of output rows. It borrows only shared, immutable data, so
+        // it is `Sync` and safe to invoke concurrently.
+        let pixel = |i: usize, j: usize| -> [T; WEIGHTS_CHANS] {
+            // Extract the view using the view extraction algorithm
+            let view: TensorView<T, WEIGHTS_ROWS, WEIGHTS_COLS, INPUT_CHANS> =
+                input.view((i, j), 0, options.view_padding, options.strides);
+            // Perform the convolution for each input channel
+            array::from_fn(|c| {
+                let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
+                let input_zero_point = i32::from_subset(&input.zero_point[0]);
+                let output_zero_point_i32 = i32::from_subset(&output_zero_point[0]);
+                let weights_zero_point = i32::from_subset(
+                    &weights
+                        .zero_point
+                        .get(c)
+                        .copied()
+                        .unwrap_or(weights.zero_point[0]),
+                );
+                // Single pass: accumulate MAC and per-channel view sum simultaneously
+                let (mac, view_sum_c) =
+                    view.buffer
+                        .zip_fold(&weights.buffer[0], (0i32, 0i32), |acc, v, w| {
+                            let v_c = i32::from_subset(&v.get(c).copied().unwrap_or(v[0]));
+                            (acc.0 + v_c * i32::from_subset(&w[c]), acc.1 + v_c)
+                        });
+                let x = (mac, view_sum_c * weights_zero_point);
+                // Per-channel sum of the weights overlapping the (unpadded) input
+                // region; interior views reuse the precomputed sum, border views
+                // subtract the weights landing on padding.
+                let weights_sum_c = if view.len == WEIGHTS_ROWS * WEIGHTS_COLS {
+                    constants.3[c]
+                } else {
+                    constants.3[c]
+                        - weights.buffer[0].zip_fold(&view.mask, 0i32, |acc, w, m| {
+                            if m {
+                                acc
+                            } else {
+                                acc + i32::from_subset(&w[c])
+                            }
+                        })
+                };
+                // Corrected integer accumulator: dot product with the input and weight
+                // zero points folded out, plus the integer bias.
+                let acc = x.0 - x.1 - input_zero_point * weights_sum_c
+                    + view.len as i32 * input_zero_point * weights_zero_point
+                    + constants.0[c];
+                // Requantize entirely in integer arithmetic, then add the output zero
+                // point and clamp to the quantized range.
+                let y = saturating_cast::<T>(
+                    multiply_by_quantized_multiplier(
+                        acc,
+                        constants.1.get(c).copied().unwrap_or(constants.1[0]),
+                        constants.2.get(c).copied().unwrap_or(constants.2[0]),
+                    ) + output_zero_point_i32,
+                );
+                // Apply the fused activation function (if any)
+                match options.fused_activation {
+                    FusedActivation::None => y,
+                    FusedActivation::Relu => relu(y, output_zero_point[0]),
+                    FusedActivation::Relu6 => relu6(y, output_zero_point[0], relu6_max),
+                }
+            })
+        };
+        fill_pixels(&mut output.buffer[0], pixel);
     }
 
     #[cfg(feature = "profiling")]

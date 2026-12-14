@@ -6,7 +6,7 @@ use simba::scalar::SupersetOf;
 use crate::activation::{relu, relu6, FusedActivation};
 use crate::buffer::Buffer2D;
 use crate::quantize::{quantize, requantize, Quantized};
-use crate::tensor::{Tensor4D, TensorView, TensorViewPadding};
+use crate::tensor::{same_pad_before, Tensor4D, TensorView, TensorViewPadding};
 
 pub struct MaxPool2DOptions {
     pub fused_activation: FusedActivation,
@@ -93,6 +93,46 @@ pub fn max_pool_2d_into<
     output.zero_point = output_zero_point;
     let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
     let buffer = &mut output.buffer[0];
+    // Fast path, same quantization in and out (TFLite's int8 max pool requires it): the
+    // requantization is the identity, so the output is the max of the taps, clamped by the
+    // activation, read in place.
+    if input.scale[0] == output_scale[0] && input.zero_point[0] == output_zero_point[0] {
+        let (pad_rows, pad_cols) = match options.view_padding {
+            TensorViewPadding::Same => (
+                same_pad_before(INPUT_ROWS, FILTER_ROWS, options.strides.0),
+                same_pad_before(INPUT_COLS, FILTER_COLS, options.strides.1),
+            ),
+            TensorViewPadding::Valid => (0, 0),
+        };
+        let (low, high) = match options.fused_activation {
+            FusedActivation::None => (T::min_value(), T::max_value()),
+            FusedActivation::Relu => (output_zero_point[0], T::max_value()),
+            FusedActivation::Relu6 => (output_zero_point[0], relu6_max),
+        };
+        let pixels = input.buffer[0].as_slice();
+        for j in 0..OUTPUT_COLS {
+            for i in 0..OUTPUT_ROWS {
+                let r0 = (i * options.strides.0) as isize - pad_rows as isize;
+                let c0 = (j * options.strides.1) as isize - pad_cols as isize;
+                let mut max = [T::min_value(); INPUT_CHANS];
+                for kc in 0..FILTER_COLS {
+                    for kr in 0..FILTER_ROWS {
+                        let (r, c) = (r0 + kr as isize, c0 + kc as isize);
+                        if r >= 0 && c >= 0 && (r as usize) < INPUT_ROWS && (c as usize) < INPUT_COLS {
+                            let px = &pixels[c as usize * INPUT_ROWS + r as usize];
+                            for (m, v) in max.iter_mut().zip(px) {
+                                *m = (*m).max(*v);
+                            }
+                        }
+                    }
+                }
+                buffer[(i, j)] = max.map(|m| m.max(low).min(high));
+            }
+        }
+        #[cfg(feature = "profiling")]
+        crate::profile::record(crate::profile::OP_MAXPOOL, _prof_start);
+        return;
+    }
     for j in 0..OUTPUT_COLS {
         for i in 0..OUTPUT_ROWS {
             // Extract the view using the view extraction algorithm

@@ -4,8 +4,10 @@ use simba::scalar::SupersetOf;
 
 use crate::activation::{relu, relu6, FusedActivation};
 use crate::buffer::Buffer2D;
-use crate::quantize::{multiply_by_quantized_multiplier, quantize, saturating_cast, Quantized};
-use crate::tensor::{Tensor4D, TensorView, TensorViewPadding};
+use crate::ops::fill_pixels;
+use crate::quantize::{multiply_by_quantized_multiplier, quantize, saturating_cast, Quantized, Requant};
+use crate::simd::{aligned16, Aligned16, Mac};
+use crate::tensor::{same_pad_before, Tensor4D, TensorView, TensorViewPadding};
 
 pub struct Conv2DOptions {
     pub fused_activation: FusedActivation,
@@ -30,7 +32,7 @@ pub fn conv_2d<
     // filters and constants) be shared across the two cores under `multicore`.
     // All instantiated quantized types (`i8`, `u8`) are `Sync`, so this does not
     // restrict callers.
-    T: Quantized + Sync,
+    T: Quantized + Sync + Mac,
     const INPUT_ROWS: usize,
     const INPUT_COLS: usize,
     const INPUT_CHANS: usize,
@@ -98,7 +100,7 @@ pub fn conv_2d_into<
     // filters and constants) be shared across the two cores under `multicore`.
     // All instantiated quantized types (`i8`, `u8`) are `Sync`, so this does not
     // restrict callers.
-    T: Quantized + Sync,
+    T: Quantized + Sync + Mac,
     const INPUT_ROWS: usize,
     const INPUT_COLS: usize,
     const INPUT_CHANS: usize,
@@ -127,119 +129,234 @@ pub fn conv_2d_into<
     output.scale = output_scale;
     output.zero_point = output_zero_point;
 
-    // Per-output-pixel computation: the filter-batch vector at output `(i, j)`.
-    // Shared by the single-core path and (under `multicore`) by both cores, each
-    // filling a disjoint band of output rows. It borrows only shared, immutable
-    // data, so it is `Sync` and safe to invoke concurrently.
-    let pixel = |i: usize, j: usize| -> [T; FILTERS_BATCHES] {
-        // Extract the view using the view extraction algorithm
-        let view: TensorView<T, FILTERS_ROWS, FILTERS_COLS, INPUT_CHANS> =
-            input.view((i, j), 0, options.view_padding, options.strides);
-        // Compute the view element sum once; it is shared across all filter batches.
-        let view_sum = view.buffer.fold(0i32, |acc, a| {
-            acc + a.iter().fold(0i32, |acc, e| acc + i32::from_subset(e))
-        });
-        // Perform the convolution for each filter batch
-        array::from_fn(|b| {
-            let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
-            let input_zero_point = i32::from_subset(&input.zero_point[0]);
-            let output_zero_point_i32 = i32::from_subset(&output_zero_point[0]);
-            let filters_zero_point = i32::from_subset(
-                &filters
-                    .zero_point
-                    .get(b)
-                    .copied()
-                    .unwrap_or(filters.zero_point[0]),
-            );
-            let x = (
-                // Perform the dot product between the input region and the filter
-                view.buffer.zip_fold(&filters.buffer[b], 0i32, |acc, v, f| {
-                    acc + v
-                        .iter()
-                        .zip(f.iter())
-                        .map(|(e1, e2)| i32::from_subset(e1) * i32::from_subset(e2))
-                        .sum::<i32>()
-                }),
-                // Use the hoisted view sum; only multiply by the per-batch filter zero point
-                view_sum * filters_zero_point,
-            );
-            // Sum of the filter weights overlapping the (unpadded) input region.
-            // For interior views the whole filter is in bounds, so the precomputed
-            // per-batch sum is used directly; only border views pay for a fold,
-            // subtracting the weights that fall on padding.
-            let filter_sum = if view.len == FILTERS_ROWS * FILTERS_COLS {
-                constants.3[b]
-            } else {
-                constants.3[b]
-                    - filters.buffer[b].zip_fold(&view.mask, 0i32, |acc, f, m| {
-                        if m {
-                            acc
-                        } else {
-                            acc + f.iter().fold(0i32, |acc, e| acc + i32::from_subset(e))
-                        }
-                    })
-            };
-            // Corrected integer accumulator: the dot product with the input and
-            // filter zero points folded out, plus the integer bias.
-            let acc = x.0 - x.1 - input_zero_point * filter_sum
-                + view.len as i32 * INPUT_CHANS as i32 * input_zero_point * filters_zero_point
-                + constants.0[b];
-            // Requantize entirely in integer arithmetic, then add the output zero
-            // point and clamp to the quantized range.
-            let y = saturating_cast::<T>(
-                multiply_by_quantized_multiplier(
-                    acc,
-                    constants.1.get(b).copied().unwrap_or(constants.1[0]),
-                    constants.2.get(b).copied().unwrap_or(constants.2[0]),
-                ) + output_zero_point_i32,
-            );
-            // Apply the fused activation function (if any)
-            match options.fused_activation {
-                FusedActivation::None => y,
-                FusedActivation::Relu => relu(y, output_zero_point[0]),
-                FusedActivation::Relu6 => relu6(y, output_zero_point[0], relu6_max),
-            }
-        })
-    };
-
-    // Single-core: fill the caller-owned output buffer in place, row by row.
-    #[cfg(not(feature = "multicore"))]
-    {
-        let buffer = &mut output.buffer[0];
-        for j in 0..OUTPUT_COLS {
-            for i in 0..OUTPUT_ROWS {
-                buffer[(i, j)] = pixel(i, j);
-            }
+    // Fast path, symmetric weights (TFLite int8: every weight zero point is 0). The input is
+    // read in place: for each filter column, FILTERS_ROWS consecutive pixels of one input
+    // column are contiguous (column-major storage), so one output value is FILTERS_COLS runs
+    // against the filter's FILTERS_COLS runs. Border taps read the input zero point, which
+    // the precomputed `input_zero_point * filter_sum` term cancels exactly, so every pixel
+    // uses the same correction. On the ESP32-S3 the runs go through the SIMD unit when the
+    // channels are a multiple of 16 and the tensors 16-byte aligned.
+    if filters.zero_point.iter().all(|z| i32::from_subset(z) == 0) {
+        let (pad_rows, pad_cols) = match options.view_padding {
+            TensorViewPadding::Same => (
+                same_pad_before(INPUT_ROWS, FILTERS_ROWS, options.strides.0),
+                same_pad_before(INPUT_COLS, FILTERS_COLS, options.strides.1),
+            ),
+            TensorViewPadding::Valid => (0, 0),
+        };
+        let zero_point = input.zero_point[0];
+        let input_zero_point = i32::from_subset(&zero_point);
+        let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
+        let requant = Requant::<FILTERS_BATCHES>::new(
+            array::from_fn(|b| constants.0[b] - input_zero_point * constants.3[b]),
+            FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS,
+            constants.1.as_slice(),
+            constants.2.as_slice(),
+            output_zero_point[0],
+            options.fused_activation,
+            relu6_max,
+        );
+        let pixels = input.buffer[0].as_slice();
+        let simd = T::SIMD
+            && INPUT_CHANS % 16 == 0
+            && aligned16(pixels.as_ptr())
+            && aligned16(filters.buffer[0].as_slice().as_ptr());
+        if T::SIMD && !simd && FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS <= PATCH {
+            conv_patch(output, input, filters, &requant, (pad_rows, pad_cols), options.strides);
+            #[cfg(feature = "profiling")]
+            crate::profile::record(crate::profile::OP_CONV, _prof_start);
+            return;
         }
-    }
-
-    // Dual-core: split the output rows across both cores, each writing its own
-    // disjoint band directly into the (already caller-owned) output buffer via a
-    // shared raw pointer. No extra output buffer is allocated — that is exactly
-    // why this needs `buffer-reuse`: the destination already lives in a reused
-    // ping-pong slot, so the second core's band costs no additional stack. The
-    // join barrier in `parallel_for_rows` orders all writes before the result is
-    // read.
-    #[cfg(feature = "multicore")]
-    {
-        let base: crate::multicore::SharedRows<[T; FILTERS_BATCHES]> =
-            crate::multicore::SharedRows(output.buffer[0].as_mut_slice().as_mut_ptr());
-        crate::multicore::parallel_for_rows(OUTPUT_ROWS, |r0, r1| {
-            // Capture the whole `SharedRows` (Copy, Sync), not the bare `*mut`.
-            let base = base;
-            for i in r0..r1 {
-                for j in 0..OUTPUT_COLS {
-                    // SAFETY: column-major index `j*OUTPUT_ROWS + i` is in bounds
-                    // (i < OUTPUT_ROWS, j < OUTPUT_COLS); the two cores cover
-                    // disjoint row bands, so writes never alias.
-                    unsafe { base.0.add(j * OUTPUT_ROWS + i).write(pixel(i, j)) };
+        let pixel = |i: usize, j: usize| -> [T; FILTERS_BATCHES] {
+            let r0 = (i * options.strides.0) as isize - pad_rows as isize;
+            let c0 = (j * options.strides.1) as isize - pad_cols as isize;
+            let inside = r0 >= 0
+                && c0 >= 0
+                && r0 as usize + FILTERS_ROWS <= INPUT_ROWS
+                && c0 as usize + FILTERS_COLS <= INPUT_COLS;
+            let border: [Aligned16<[[T; INPUT_CHANS]; FILTERS_ROWS]>; FILTERS_COLS];
+            let cols: [&[T]; FILTERS_COLS] = if inside {
+                array::from_fn(|kc| {
+                    let start = (c0 as usize + kc) * INPUT_ROWS + r0 as usize;
+                    pixels[start..start + FILTERS_ROWS].as_flattened()
+                })
+            } else {
+                // Border pixel: its columns copied, taps on padding set to the zero point.
+                border = array::from_fn(|kc| {
+                    Aligned16(array::from_fn(|kr| {
+                        let (r, c) = (r0 + kr as isize, c0 + kc as isize);
+                        if r >= 0 && c >= 0 && (r as usize) < INPUT_ROWS && (c as usize) < INPUT_COLS {
+                            pixels[c as usize * INPUT_ROWS + r as usize]
+                        } else {
+                            [zero_point; INPUT_CHANS]
+                        }
+                    }))
+                });
+                array::from_fn(|kc| border[kc].0.as_flattened())
+            };
+            let mut acc = [0i32; FILTERS_BATCHES];
+            if simd {
+                let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr());
+                // SAFETY: `simd` checked the SIMD unit, 16-byte aligned input and filters
+                // and channels a multiple of 16, so every run (input, border copy, filter)
+                // is aligned, FILTERS_ROWS * INPUT_CHANS long, and in bounds; the filters
+                // are contiguous (no skip).
+                let first = filters.buffer[0].as_slice().as_flattened().as_ptr();
+                unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+            } else {
+                for (b, a) in acc.iter_mut().enumerate() {
+                    *a = T::mac(&cols, filters.buffer[b].as_slice().as_flattened());
                 }
             }
-        });
+            requant.apply_all(&acc)
+        };
+        fill_pixels(&mut output.buffer[0], pixel);
+    } else {
+        // Per-output-pixel computation: the filter-batch vector at output `(i, j)`.
+        // Shared by the single-core path and (under `multicore`) by both cores, each
+        // filling a disjoint band of output rows. It borrows only shared, immutable
+        // data, so it is `Sync` and safe to invoke concurrently.
+        let pixel = |i: usize, j: usize| -> [T; FILTERS_BATCHES] {
+            // Extract the view using the view extraction algorithm
+            let view: TensorView<T, FILTERS_ROWS, FILTERS_COLS, INPUT_CHANS> =
+                input.view((i, j), 0, options.view_padding, options.strides);
+            // Compute the view element sum once; it is shared across all filter batches.
+            let view_sum = view.buffer.fold(0i32, |acc, a| {
+                acc + a.iter().fold(0i32, |acc, e| acc + i32::from_subset(e))
+            });
+            // Perform the convolution for each filter batch
+            array::from_fn(|b| {
+                let relu6_max = quantize(6., output_scale[0], output_zero_point[0]);
+                let input_zero_point = i32::from_subset(&input.zero_point[0]);
+                let output_zero_point_i32 = i32::from_subset(&output_zero_point[0]);
+                let filters_zero_point = i32::from_subset(
+                    &filters
+                        .zero_point
+                        .get(b)
+                        .copied()
+                        .unwrap_or(filters.zero_point[0]),
+                );
+                let x = (
+                    // Perform the dot product between the input region and the filter
+                    view.buffer.zip_fold(&filters.buffer[b], 0i32, |acc, v, f| {
+                        acc + v
+                            .iter()
+                            .zip(f.iter())
+                            .map(|(e1, e2)| i32::from_subset(e1) * i32::from_subset(e2))
+                            .sum::<i32>()
+                    }),
+                    // Use the hoisted view sum; only multiply by the per-batch filter zero point
+                    view_sum * filters_zero_point,
+                );
+                // Sum of the filter weights overlapping the (unpadded) input region.
+                // For interior views the whole filter is in bounds, so the precomputed
+                // per-batch sum is used directly; only border views pay for a fold,
+                // subtracting the weights that fall on padding.
+                let filter_sum = if view.len == FILTERS_ROWS * FILTERS_COLS {
+                    constants.3[b]
+                } else {
+                    constants.3[b]
+                        - filters.buffer[b].zip_fold(&view.mask, 0i32, |acc, f, m| {
+                            if m {
+                                acc
+                            } else {
+                                acc + f.iter().fold(0i32, |acc, e| acc + i32::from_subset(e))
+                            }
+                        })
+                };
+                // Corrected integer accumulator: the dot product with the input and
+                // filter zero points folded out, plus the integer bias.
+                let acc = x.0 - x.1 - input_zero_point * filter_sum
+                    + view.len as i32 * INPUT_CHANS as i32 * input_zero_point * filters_zero_point
+                    + constants.0[b];
+                // Requantize entirely in integer arithmetic, then add the output zero
+                // point and clamp to the quantized range.
+                let y = saturating_cast::<T>(
+                    multiply_by_quantized_multiplier(
+                        acc,
+                        constants.1.get(b).copied().unwrap_or(constants.1[0]),
+                        constants.2.get(b).copied().unwrap_or(constants.2[0]),
+                    ) + output_zero_point_i32,
+                );
+                // Apply the fused activation function (if any)
+                match options.fused_activation {
+                    FusedActivation::None => y,
+                    FusedActivation::Relu => relu(y, output_zero_point[0]),
+                    FusedActivation::Relu6 => relu6(y, output_zero_point[0], relu6_max),
+                }
+            })
+        };
+        fill_pixels(&mut output.buffer[0], pixel);
     }
 
     #[cfg(feature = "profiling")]
     crate::profile::record(crate::profile::OP_CONV, _prof_start);
+}
+
+/// Longest patch (filter rows x cols x input channels) [`conv_patch`] handles.
+const PATCH: usize = 64;
+
+/// Conv with few input channels (not a multiple of 16, e.g. an RGB first layer) on the SIMD
+/// unit: each output pixel's patch is copied into one 16-byte aligned run, zero-padded, and
+/// dotted with the filters padded the same way once per layer. Taps on padding hold the input
+/// zero point, as in the main path; the zero tail meets zero weights.
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn conv_patch<
+    T: Quantized + Sync + Mac,
+    const INPUT_ROWS: usize,
+    const INPUT_COLS: usize,
+    const INPUT_CHANS: usize,
+    const FILTERS_BATCHES: usize,
+    const FILTERS_ROWS: usize,
+    const FILTERS_COLS: usize,
+    const FILTERS_QUANTS: usize,
+    const OUTPUT_ROWS: usize,
+    const OUTPUT_COLS: usize,
+>(
+    output: &mut Tensor4D<T, 1, OUTPUT_ROWS, OUTPUT_COLS, FILTERS_BATCHES, 1>,
+    input: &Tensor4D<T, 1, INPUT_ROWS, INPUT_COLS, INPUT_CHANS, 1>,
+    filters: &Tensor4D<T, FILTERS_BATCHES, FILTERS_ROWS, FILTERS_COLS, INPUT_CHANS, FILTERS_QUANTS>,
+    requant: &Requant<FILTERS_BATCHES>,
+    (pad_rows, pad_cols): (usize, usize),
+    strides: (usize, usize),
+) {
+    let len = FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS;
+    let run = len.div_ceil(16) * 16;
+    let zero = T::from_superset_unchecked(&0);
+    let padded: [Aligned16<[T; PATCH]>; FILTERS_BATCHES] = array::from_fn(|b| {
+        let mut f = Aligned16([zero; PATCH]);
+        f.0[..len].copy_from_slice(filters.buffer[b].as_slice().as_flattened());
+        f
+    });
+    let pixels = input.buffer[0].as_slice();
+    let zero_point = [input.zero_point[0]; INPUT_CHANS];
+    let pixel = |i: usize, j: usize| -> [T; FILTERS_BATCHES] {
+        let r0 = (i * strides.0) as isize - pad_rows as isize;
+        let c0 = (j * strides.1) as isize - pad_cols as isize;
+        // Taps in the filters' order (column-major): kernel column, then row.
+        let mut patch = Aligned16([zero; PATCH]);
+        for kc in 0..FILTERS_COLS {
+            for kr in 0..FILTERS_ROWS {
+                let (r, c) = (r0 + kr as isize, c0 + kc as isize);
+                let tap = if r >= 0 && c >= 0 && (r as usize) < INPUT_ROWS && (c as usize) < INPUT_COLS {
+                    &pixels[c as usize * INPUT_ROWS + r as usize]
+                } else {
+                    &zero_point
+                };
+                let at = (kc * FILTERS_ROWS + kr) * INPUT_CHANS;
+                patch.0[at..at + INPUT_CHANS].copy_from_slice(tap);
+            }
+        }
+        let ptr = [patch.0.as_ptr()];
+        let mut acc = [0i32; FILTERS_BATCHES];
+        // SAFETY: only called when `T::SIMD`; `patch` and every `padded[b]` are 16-byte
+        // aligned runs of PATCH >= `run` elements, consecutive (PATCH - `run` apart), `run`
+        // a positive multiple of 16 and PATCH (64) too.
+        unsafe { T::mac_simd(&ptr, run, padded[0].0.as_ptr(), PATCH - run, &mut acc) };
+        requant.apply_all(&acc)
+    };
+    fill_pixels(&mut output.buffer[0], pixel);
 }
 
 #[cfg(test)]

@@ -39,3 +39,42 @@ pub use sigmoid::*;
 pub use softmax::*;
 pub use tanh::*;
 pub use transpose_conv_2d::*;
+
+use crate::buffer::Buffer2D;
+use crate::quantize::Quantized;
+
+/// Writes `pixel(i, j)` to every output position, column by column (the buffer's order).
+/// Under `multicore` the output rows are split across both cores.
+#[inline(always)]
+pub(crate) fn fill_pixels<T: Quantized, const ROWS: usize, const COLS: usize, const CHANS: usize>(
+    output: &mut Buffer2D<[T; CHANS], ROWS, COLS>,
+    pixel: impl Fn(usize, usize) -> [T; CHANS] + Sync,
+) {
+    #[cfg(not(feature = "multicore"))]
+    for j in 0..COLS {
+        for i in 0..ROWS {
+            output[(i, j)] = pixel(i, j);
+        }
+    }
+
+    // Dual-core: each core writes its own disjoint band of rows directly into the
+    // caller-owned output (a reused ping-pong slot under `buffer-reuse`) via a shared raw
+    // pointer. The join barrier in `parallel_for_rows` orders all writes before the
+    // result is read.
+    #[cfg(feature = "multicore")]
+    {
+        let base: crate::multicore::SharedRows<[T; CHANS]> =
+            crate::multicore::SharedRows(output.as_mut_slice().as_mut_ptr());
+        crate::multicore::parallel_for_rows(ROWS, |r0, r1| {
+            // Capture the whole `SharedRows` (Copy, Sync), not the bare `*mut`.
+            let base = base;
+            for i in r0..r1 {
+                for j in 0..COLS {
+                    // SAFETY: column-major index `j*ROWS + i` is in bounds (i < ROWS,
+                    // j < COLS); the two cores cover disjoint row bands, so writes never alias.
+                    unsafe { base.0.add(j * ROWS + i).write(pixel(i, j)) };
+                }
+            }
+        });
+    }
+}

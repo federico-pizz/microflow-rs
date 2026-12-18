@@ -50,10 +50,20 @@ pub(crate) fn fill_pixels<T: Quantized, const ROWS: usize, const COLS: usize, co
     output: &mut Buffer2D<[T; CHANS], ROWS, COLS>,
     pixel: impl Fn(usize, usize) -> [T; CHANS] + Sync,
 ) {
+    fill_pixels_in_place(output, |i, j, out| *out = pixel(i, j));
+}
+
+/// [`fill_pixels`] with `pixel(i, j, out)` writing its output slot itself (a returned array
+/// was copied twice per pixel, by memcpy calls).
+#[inline(always)]
+pub(crate) fn fill_pixels_in_place<T: Quantized, const ROWS: usize, const COLS: usize, const CHANS: usize>(
+    output: &mut Buffer2D<[T; CHANS], ROWS, COLS>,
+    pixel: impl Fn(usize, usize, &mut [T; CHANS]) + Sync,
+) {
     #[cfg(not(feature = "multicore"))]
     for j in 0..COLS {
         for i in 0..ROWS {
-            output[(i, j)] = pixel(i, j);
+            pixel(i, j, &mut output[(i, j)]);
         }
     }
 
@@ -71,8 +81,9 @@ pub(crate) fn fill_pixels<T: Quantized, const ROWS: usize, const COLS: usize, co
             for i in r0..r1 {
                 for j in 0..COLS {
                     // SAFETY: column-major index `j*ROWS + i` is in bounds (i < ROWS,
-                    // j < COLS); the two cores cover disjoint row bands, so writes never alias.
-                    unsafe { base.0.add(j * ROWS + i).write(pixel(i, j)) };
+                    // j < COLS); the two cores cover disjoint row bands, so the `&mut`s
+                    // never alias.
+                    pixel(i, j, unsafe { &mut *base.0.add(j * ROWS + i) });
                 }
             }
         });

@@ -119,23 +119,26 @@ pub struct Requant<const N: usize> {
 #[repr(C, align(32))]
 struct Channel {
     offset: i32,
+    /// `offset`'s sign: with it, an i64 the SIMD dot loads into its accumulator.
+    offset_hi: i32,
     multiplier: i32,
     /// TFLite's shift: left if positive, right if negative.
     shift: i32,
     /// The fast path's bound on `|acc + offset|`: 2^29, or 0 when the shift rules it out.
     limit: u32,
-    /// The fast path's rounding bias 2^e and final shift e + 1, e = -shift.
+    /// The fast path's rounding bias 2^e + 1 and final shift e + 1, e = -shift.
     bias: i32,
     fast_shift: u32,
 }
 
-// `Requant::fast_xtensa` reads the records by offset.
+// `Requant::fast_xtensa` and `crate::simd::Requantize` read the records by offset.
 const _: () = assert!(
     size_of::<Channel>() == 32
         && core::mem::offset_of!(Channel, offset) == 0
-        && core::mem::offset_of!(Channel, multiplier) == 4
-        && core::mem::offset_of!(Channel, bias) == 16
-        && core::mem::offset_of!(Channel, fast_shift) == 20
+        && core::mem::offset_of!(Channel, offset_hi) == 4
+        && core::mem::offset_of!(Channel, multiplier) == 8
+        && core::mem::offset_of!(Channel, bias) == 20
+        && core::mem::offset_of!(Channel, fast_shift) == 24
 );
 
 impl<const N: usize> Requant<N> {
@@ -166,10 +169,11 @@ impl<const N: usize> Requant<N> {
             let fast = (1..=29).contains(&e);
             Channel {
                 offset: offset[c],
+                offset_hi: offset[c] >> 31,
                 multiplier,
                 shift,
                 limit: if fast { 1 << 29 } else { 0 },
-                bias: if fast { 1 << e } else { 0 },
+                bias: if fast { (1 << e) + 1 } else { 0 },
                 fast_shift: if fast { e as u32 + 1 } else { 0 },
             }
         });
@@ -214,7 +218,7 @@ impl<const N: usize> Requant<N> {
     fn fast_xtensa<T: Quantized>(&self, acc: &[i32; N]) -> [T; N] {
         let mut out = core::mem::MaybeUninit::<[T; N]>::uninit();
         // SAFETY: reads N accumulators and N channel records (32 bytes each: offset at 0,
-        // multiplier 4, bias 16, fast_shift 20), writes N bytes to `out`, which is N one-byte
+        // multiplier 8, bias 20, fast_shift 24), writes N bytes to `out`, which is N one-byte
         // T (the caller checked the size): all of it. The clamp keeps every value within T,
         // and its low byte is the T. LOOPNEZ: see `crate::simd`, nothing else loops in here.
         unsafe {
@@ -222,16 +226,15 @@ impl<const N: usize> Requant<N> {
                 "loopnez {n}, 2f",
                 "l32i.n {x}, {acc}, 0",
                 "l32i.n {t}, {ch}, 0",
-                "l32i.n {m}, {ch}, 4",
-                "l32i {b}, {ch}, 16",
+                "l32i.n {m}, {ch}, 8",
+                "l32i {b}, {ch}, 20",
                 "add.n {x}, {x}, {t}",
-                "l32i {t}, {ch}, 20",
+                "l32i {t}, {ch}, 24",
                 "slli {x}, {x}, 2",
                 "mulsh {x}, {x}, {m}",
                 "ssr {t}",
                 "addi.n {acc}, {acc}, 4",
                 "addi {ch}, {ch}, 32",
-                "addi.n {x}, {x}, 1",
                 "srai {m}, {x}, 31",
                 "add.n {x}, {x}, {b}",
                 "addx2 {x}, {m}, {x}",
@@ -259,6 +262,13 @@ impl<const N: usize> Requant<N> {
         }
     }
 
+    /// For [`crate::simd::Requantize`]: the channel records, zero point, low and high, when
+    /// every channel takes the fast path.
+    #[inline(always)]
+    pub fn fused(&self) -> Option<(*const i32, i32, i32, i32)> {
+        self.all_fast.then_some((self.ch.as_ptr().cast(), self.output_zero_point, self.low, self.high))
+    }
+
     #[inline(always)]
     fn finish<T: Quantized>(&self, y: i32) -> T {
         T::from_superset_unchecked(&(y + self.output_zero_point).max(self.low).min(self.high))
@@ -269,11 +279,13 @@ impl<const N: usize> Requant<N> {
 /// 1 <= e <= 29 (e = -shift). Its doubling high multiply is floor((x * m + 2^30) / 2^31) =
 /// floor((F + 1) / 2) with F = floor(x * m / 2^30), the high word of (4x) * m. Its rounding
 /// divide by 2^e (ties away from zero) is floor((d + 2^(e-1) - [d < 0]) / 2^e). Nested floors
-/// merge: y = floor((s + 2^e - 2 [s < 0]) / 2^(e+1)), s = F + 1, no overflow in range.
+/// merge: y = floor((F + 1 + 2^e - 2 [F + 1 < 0]) / 2^(e+1)). [F < 0] may stand for
+/// [F + 1 < 0]: they differ only at F = -1, where both give 0 (0 <= 2^e - 2 < 2^(e+1)). So
+/// `bias` = 2^e + 1, and no overflow in range.
 #[inline(always)]
 fn fast(ch: &Channel, x: i32) -> i32 {
-    let s = ((i64::from(x << 2) * i64::from(ch.multiplier)) >> 32) as i32 + 1;
-    (s + 2 * (s >> 31) + ch.bias) >> ch.fast_shift
+    let f = ((i64::from(x << 2) * i64::from(ch.multiplier)) >> 32) as i32;
+    (f + 2 * (f >> 31) + ch.bias) >> ch.fast_shift
 }
 
 /// [`Requant::apply`] outside its fast path's range (never, for the int8 layers seen so far).
@@ -314,6 +326,16 @@ mod tests {
             let rq = Requant::<1>::new([offset], 288, &[multiplier], &[shift], zero_point, FusedActivation::Relu, 0i8);
             let small = acc % (288 << 14);
             assert_eq!(rq.apply_all::<i8>(&[small]), [rq.apply::<i8>(0, small)]);
+        }
+    }
+
+    #[test]
+    fn requant_fast_at_f_minus_one() {
+        use crate::activation::FusedActivation;
+        // x = -1, m = 2^30 gives F = -1, the one value where `fast` uses [F < 0] for [F + 1 < 0]
+        for shift in -29..=-1 {
+            let rq = Requant::<1>::new([0], 1, &[1 << 30], &[shift], 0i8, FusedActivation::None, 0i8);
+            assert_eq!(rq.apply::<i8>(0, -1), saturating_cast::<i8>(multiply_by_quantized_multiplier(-1, 1 << 30, shift)));
         }
     }
 

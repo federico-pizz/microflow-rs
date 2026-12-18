@@ -4,9 +4,9 @@ use simba::scalar::SupersetOf;
 
 use crate::activation::{relu, relu6, FusedActivation};
 use crate::buffer::Buffer2D;
-use crate::ops::fill_pixels;
+use crate::ops::{fill_pixels, fill_pixels_in_place};
 use crate::quantize::{multiply_by_quantized_multiplier, quantize, saturating_cast, Quantized, Requant};
-use crate::simd::{aligned16, Aligned16, Mac};
+use crate::simd::{aligned16, Aligned16, Mac, Requantize, Seg};
 use crate::tensor::{same_pad_before, Tensor4D, TensorView, TensorViewPadding};
 
 pub struct Conv2DOptions {
@@ -169,13 +169,93 @@ pub fn conv_2d_into<
             crate::profile::record(crate::profile::OP_CONV, _prof_start);
             return;
         }
-        let pixel = |i: usize, j: usize| -> [T; FILTERS_BATCHES] {
+        // Register-blocked SIMD dot (`Mac::mac_seg`): the patch's k chunks, in filter order, in
+        // segments of up to 6 held in registers, each streaming all filters: `segs - 1` of `n`
+        // chunks, then `tail`. Constants, so each call keeps one asm variant (computed out here
+        // and captured, they were run-time values in the per-pixel closure).
+        const fn segments(k: usize) -> (usize, usize, usize) {
+            let segs = k.div_ceil(6);
+            if segs == 0 {
+                return (1, 0, 0);
+            }
+            let n = k.div_ceil(segs);
+            (segs, n, k - n * (segs - 1))
+        }
+        let blocked = simd
+            && requant.fused().is_some()
+            && const {
+                let k = FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS / 16;
+                k >= 1 && FILTERS_BATCHES >= 2
+            };
+        let zp_run = Aligned16([zero_point; INPUT_CHANS]);
+        let pixel = |i: usize, j: usize, dst: &mut [T; FILTERS_BATCHES]| {
             let r0 = (i * options.strides.0) as isize - pad_rows as isize;
             let c0 = (j * options.strides.1) as isize - pad_cols as isize;
             let inside = r0 >= 0
                 && c0 >= 0
                 && r0 as usize + FILTERS_ROWS <= INPUT_ROWS
                 && c0 as usize + FILTERS_COLS <= INPUT_COLS;
+            if let (true, Some((ch, zp, low, high))) = (blocked, requant.fused()) {
+                let per_tap = INPUT_CHANS / 16;
+                let k = FILTERS_ROWS * FILTERS_COLS * per_tap;
+                let (segs, n, tail) = const { segments(FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS / 16) };
+                // Chunk `c` of the patch, read in place: inside the input a constant offset from
+                // the pixel's first tap; on the border, taps on padding read `zp_run`.
+                let base = pixels.as_ptr().cast::<T>().wrapping_offset((c0 * INPUT_ROWS as isize + r0) * INPUT_CHANS as isize);
+                // Macros, not closures: closures were outlined (and shared between layers), so
+                // every call took run-time arguments and picked among all asm variants.
+                macro_rules! chunks {
+                    ($start:expr, $len:expr) => {{
+                        let (start, len) = ($start, $len);
+                        if inside {
+                            array::from_fn(|i| {
+                                let c = start + i.min(len - 1);
+                                let (t, sub) = (c / per_tap, c % per_tap * 16);
+                                base.wrapping_add(((t / FILTERS_ROWS) * INPUT_ROWS + t % FILTERS_ROWS) * INPUT_CHANS + sub)
+                            })
+                        } else {
+                            array::from_fn(|i| {
+                                let c = start + i.min(len - 1);
+                                let (t, sub) = (c / per_tap, c % per_tap * 16);
+                                let (r, cc) = (r0 + (t % FILTERS_ROWS) as isize, c0 + (t / FILTERS_ROWS) as isize);
+                                let tap = if r >= 0 && cc >= 0 && (r as usize) < INPUT_ROWS && (cc as usize) < INPUT_COLS {
+                                    &pixels[cc as usize * INPUT_ROWS + r as usize]
+                                } else {
+                                    &zp_run.0
+                                };
+                                tap.as_ptr().wrapping_add(sub)
+                            })
+                        }
+                    }};
+                }
+                let w = filters.buffer[0].as_slice().as_flattened().as_ptr();
+                let mut part = core::mem::MaybeUninit::<[i64; FILTERS_BATCHES]>::uninit();
+                let part = part.as_mut_ptr().cast::<i64>();
+                let rq = Requantize { ch, zp, low, high, out: dst.as_mut_ptr().cast() };
+                macro_rules! seg {
+                    ($start:expr, $len:expr, $seg:expr) => {{
+                        let (start, len) = ($start, $len);
+                        let x: [*const T; 6] = chunks!(start, len);
+                        // SAFETY: `simd` checked the SIMD unit, 16-byte aligned input and
+                        // filters and channels a multiple of 16: every chunk is aligned and in
+                        // bounds. `len` is 1 to 6, 2+ filters; the segment's filter chunks start
+                        // `start` chunks into each filter, `k` chunks apart; segments run first to
+                        // last; `fused()` checked the fast path; `rq` holds FILTERS_BATCHES
+                        // records and outputs.
+                        unsafe { T::mac_seg(&x[..len], w.add(start * 16), k * 16, FILTERS_BATCHES, part, $seg, rq) }
+                    }};
+                }
+                if segs == 1 {
+                    seg!(0, k, Seg::Single);
+                } else {
+                    seg!(0, n, Seg::First);
+                    for s in 1..segs - 1 {
+                        seg!(s * n, n, Seg::Middle);
+                    }
+                    seg!((segs - 1) * n, tail, Seg::Last);
+                }
+                return;
+            }
             let border: [Aligned16<[[T; INPUT_CHANS]; FILTERS_ROWS]>; FILTERS_COLS];
             let cols: [&[[T; INPUT_CHANS]]; FILTERS_COLS] = if inside {
                 array::from_fn(|kc| {
@@ -199,22 +279,12 @@ pub fn conv_2d_into<
             let mut acc = [0i32; FILTERS_BATCHES];
             if simd {
                 // SAFETY: `simd` checked the SIMD unit, 16-byte aligned input and filters
-                // and channels a multiple of 16, so every run (input, border copy, patch,
-                // filter) is aligned, FILTERS_ROWS * INPUT_CHANS (patch: x FILTERS_COLS) long,
-                // and in bounds; the filters are contiguous (no skip).
+                // and channels a multiple of 16, so every run (input, border copy, filter) is
+                // aligned, FILTERS_ROWS * INPUT_CHANS long, and in bounds; the filters are
+                // contiguous (no skip).
                 let first = filters.buffer[0].as_slice().as_flattened().as_ptr();
-                if INPUT_CHANS == 16 && FILTERS_COLS > 1 {
-                    // 16 channels make 3-chunk columns, where each column's setup dominates:
-                    // copied into one run (im2col, same order as the filter), a pixel is one
-                    // column. A 16-channel conv with 32 filters -13%, with 16 unchanged.
-                    let patch: Aligned16<[[[T; INPUT_CHANS]; FILTERS_ROWS]; FILTERS_COLS]> =
-                        Aligned16(array::from_fn(|kc| cols[kc].try_into().unwrap()));
-                    let run = [patch.0.as_ptr().cast::<T>()];
-                    unsafe { T::mac_simd(&run, FILTERS_COLS * FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
-                } else {
-                    let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
-                    unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
-                }
+                let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
+                unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
             } else if FILTERS_ROWS * FILTERS_COLS == 1 {
                 // 1x1: one flat run. Measured faster here than Mac::mac's fixed-length loop
                 // (17 and 33 channels 40-44 vs 58-74 ns per MAC).
@@ -228,9 +298,9 @@ pub fn conv_2d_into<
                     *a = T::mac(&cols, filters.buffer[b].as_slice());
                 }
             }
-            requant.apply_all(&acc)
+            *dst = requant.apply_all(&acc);
         };
-        fill_pixels(&mut output.buffer[0], pixel);
+        fill_pixels_in_place(&mut output.buffer[0], pixel);
     } else {
         // Per-output-pixel computation: the filter-batch vector at output `(i, j)`.
         // Shared by the single-core path and (under `multicore`) by both cores, each
@@ -316,10 +386,17 @@ pub fn conv_2d_into<
 /// Longest patch (filter rows x cols x input channels) [`conv_patch`] handles.
 const PATCH: usize = 64;
 
+/// Bytes a kernel column of `col` bytes takes in [`conv_patch`]'s patch, `cols` columns.
+const fn slot(col: usize, cols: usize) -> usize {
+    if col <= 16 && cols * 16 <= PATCH { 16 } else { col }
+}
+
 /// Conv with few input channels (not a multiple of 16, e.g. an RGB first layer) on the SIMD
-/// unit: each output pixel's patch is copied into one 16-byte aligned run, zero-padded, and
-/// dotted with the filters padded the same way once per layer. Taps on padding hold the input
-/// zero point, as in the main path; the zero tail meets zero weights.
+/// unit: each output pixel's patch is copied into one 16-byte aligned run and dotted with the
+/// filters laid out the same way once per layer. A kernel column takes a 16-byte slot when it
+/// fits (one unaligned 16-byte copy fills it inside the input; the bytes past the column meet
+/// zero weights), else the columns are packed and the run zero-padded. Taps on padding hold the
+/// input zero point, as in the main path.
 #[inline(never)]
 #[allow(clippy::type_complexity)]
 fn conv_patch<
@@ -341,42 +418,80 @@ fn conv_patch<
     (pad_rows, pad_cols): (usize, usize),
     strides: (usize, usize),
 ) {
-    let len = FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS;
-    let run = len.div_ceil(16) * 16;
+    let col = const { slot(FILTERS_ROWS * INPUT_CHANS, FILTERS_COLS) };
     let zero = T::from_superset_unchecked(&0);
     let padded: [Aligned16<[T; PATCH]>; FILTERS_BATCHES] = array::from_fn(|b| {
         let mut f = Aligned16([zero; PATCH]);
-        f.0[..len].copy_from_slice(filters.buffer[b].as_slice().as_flattened());
+        for (kc, w) in filters.buffer[b].as_slice().as_chunks::<FILTERS_ROWS>().0.iter().enumerate() {
+            f.0[kc * col..][..FILTERS_ROWS * INPUT_CHANS].copy_from_slice(w.as_flattened());
+        }
         f
     });
     let pixels = input.buffer[0].as_slice();
     let zero_point = [input.zero_point[0]; INPUT_CHANS];
-    let pixel = |i: usize, j: usize| -> [T; FILTERS_BATCHES] {
+    let pixel = |i: usize, j: usize, dst: &mut [T; FILTERS_BATCHES]| {
         let r0 = (i * strides.0) as isize - pad_rows as isize;
         let c0 = (j * strides.1) as isize - pad_cols as isize;
         // Taps in the filters' order (column-major): kernel column, then row.
-        let mut patch = Aligned16([zero; PATCH]);
-        for kc in 0..FILTERS_COLS {
-            for kr in 0..FILTERS_ROWS {
-                let (r, c) = (r0 + kr as isize, c0 + kc as isize);
-                let tap = if r >= 0 && c >= 0 && (r as usize) < INPUT_ROWS && (c as usize) < INPUT_COLS {
-                    &pixels[c as usize * INPUT_ROWS + r as usize]
-                } else {
-                    &zero_point
-                };
-                let at = (kc * FILTERS_ROWS + kr) * INPUT_CHANS;
-                patch.0[at..at + INPUT_CHANS].copy_from_slice(tap);
+        let mut patch = core::mem::MaybeUninit::<Aligned16<[T; PATCH]>>::uninit();
+        // Again in here: captured, the constants were run-time values in this closure.
+        let col = const { slot(FILTERS_ROWS * INPUT_CHANS, FILTERS_COLS) };
+        if r0 >= 0 && c0 >= 0 && r0 as usize + FILTERS_ROWS <= INPUT_ROWS && c0 as usize + FILTERS_COLS <= INPUT_COLS {
+            // Inside: a kernel column's taps are contiguous in the input, one run each.
+            let at = |kc: usize| (c0 as usize + kc) * INPUT_ROWS + r0 as usize;
+            let src = |kc: usize| pixels.as_ptr().cast::<T>().wrapping_add(at(kc) * INPUT_CHANS);
+            let end = pixels.as_ptr_range().end.cast::<T>();
+            if col == 16 && (src(FILTERS_COLS - 1) as usize & !15) + 32 <= end as usize {
+                for kc in 0..FILTERS_COLS {
+                    // SAFETY: only called when `T::SIMD`; the last column's 32-byte window was
+                    // checked inside the input, the input is 16-byte aligned (Tensor4D) and
+                    // the earlier columns' windows lie before; FILTERS_COLS slots fit in PATCH.
+                    unsafe { T::copy16(src(kc), patch.as_mut_ptr().cast::<T>().add(16 * kc)) };
+                }
+            } else {
+                let patch = patch.write(Aligned16([zero; PATCH]));
+                for kc in 0..FILTERS_COLS {
+                    patch.0[kc * col..][..FILTERS_ROWS * INPUT_CHANS]
+                        .copy_from_slice(pixels[at(kc)..at(kc) + FILTERS_ROWS].as_flattened());
+                }
+            }
+        } else {
+            let patch = patch.write(Aligned16([zero; PATCH]));
+            for kc in 0..FILTERS_COLS {
+                for kr in 0..FILTERS_ROWS {
+                    let (r, c) = (r0 + kr as isize, c0 + kc as isize);
+                    let tap = if r >= 0 && c >= 0 && (r as usize) < INPUT_ROWS && (c as usize) < INPUT_COLS {
+                        &pixels[c as usize * INPUT_ROWS + r as usize]
+                    } else {
+                        &zero_point
+                    };
+                    patch.0[kc * col + kr * INPUT_CHANS..][..INPUT_CHANS].copy_from_slice(tap);
+                }
             }
         }
-        let ptr = [patch.0.as_ptr()];
+        // Only read by the dot, through this pointer: the copies above wrote every byte it reads.
+        let run_at = patch.as_ptr().cast::<T>();
+        let first = padded[0].0.as_ptr();
+        let run = (FILTERS_COLS * col).div_ceil(16) * 16;
+        if let (1..=6, 2.., Some((ch, zp, low, high))) = (run / 16, FILTERS_BATCHES, requant.fused()) {
+            // The patch's chunks stay in registers across the filters (see `Mac::mac_seg`).
+            let x: [*const T; 6] = array::from_fn(|c| run_at.wrapping_add(16 * c.min(run / 16 - 1)));
+            let rq = Requantize { ch, zp, low, high, out: dst.as_mut_ptr().cast() };
+            // SAFETY: only called when `T::SIMD`; the run and every `padded[b]` are 16-byte
+            // aligned runs of PATCH >= `run` elements, PATCH apart; 1 to 6 chunks, 2+ filters;
+            // `fused()` checked the fast path; `rq` holds FILTERS_BATCHES records and outputs.
+            unsafe { T::mac_seg(&x[..run / 16], first, PATCH, FILTERS_BATCHES, core::ptr::null_mut(), Seg::Single, rq) };
+            return;
+        }
+        let ptr = [run_at];
         let mut acc = [0i32; FILTERS_BATCHES];
-        // SAFETY: only called when `T::SIMD`; `patch` and every `padded[b]` are 16-byte
+        // SAFETY: only called when `T::SIMD`; the run and every `padded[b]` are 16-byte
         // aligned runs of PATCH >= `run` elements, consecutive (PATCH - `run` apart), `run`
         // a positive multiple of 16 and PATCH (64) too.
-        unsafe { T::mac_simd(&ptr, run, padded[0].0.as_ptr(), PATCH - run, &mut acc) };
-        requant.apply_all(&acc)
+        unsafe { T::mac_simd(&ptr, run, first, PATCH - run, &mut acc) };
+        *dst = requant.apply_all(&acc);
     };
-    fill_pixels(&mut output.buffer[0], pixel);
+    fill_pixels_in_place(&mut output.buffer[0], pixel);
 }
 
 #[cfg(test)]

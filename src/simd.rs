@@ -15,6 +15,32 @@ pub fn aligned16<T>(p: *const T) -> bool {
     p as usize % 16 == 0
 }
 
+/// Which part of a patch a [`Mac::mac_seg`] call covers: where each filter's sum starts and
+/// where it goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Seg {
+    /// The whole patch: from 0, plus the offset, to the requantized output.
+    Single,
+    /// The first of several: from the channel record's offset to `part[b]`.
+    First,
+    /// From `part[b]` back to `part[b]`.
+    Middle,
+    /// From `part[b]` to the requantized output.
+    Last,
+}
+
+/// The requantization a [`Mac::mac_seg`] ends in: `crate::quantize::Requant`'s all-fast formula
+/// on its 32-byte channel records `ch` (offset as an i64 at 0, multiplier at 8, bias 2^e + 1 at
+/// 20, final shift at 24), then the zero point and the clamp; one byte per filter to `out`.
+#[derive(Clone, Copy)]
+pub struct Requantize {
+    pub ch: *const i32,
+    pub zp: i32,
+    pub low: i32,
+    pub high: i32,
+    pub out: *mut i8,
+}
+
 pub trait Mac: Copy + SubsetOf<i32> {
     /// Whether [`Mac::mac_simd`] is available on this target.
     const SIMD: bool = false;
@@ -50,6 +76,32 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// a positive multiple of 16, `skip` of 16 too.
     #[inline(always)]
     unsafe fn mac_simd(_cols: &[*const Self], _n: usize, _filters: *const Self, _skip: usize, _out: &mut [i32]) {
+        unreachable!()
+    }
+
+    /// Register-blocked dot over one segment `seg` of a patch: the input chunks `x` are
+    /// loaded once and stay in registers while the matching chunks of `nb` filters stream past,
+    /// filter `b`'s at `filters + b * stride`; partial sums in `part[b]`.
+    ///
+    /// # Safety
+    /// Only when [`Mac::SIMD`]. `x` holds 1 to 6 pointers and `nb >= 2`; every `x[i]` and
+    /// filter chunk addresses 16 readable, 16-byte aligned bytes; `stride` is a multiple of 16
+    /// and at least `16 * x.len()`; `part` holds `nb` 8-byte aligned values, written by a
+    /// `First` or `Middle` segment before it is read; `rq` holds `nb` channel records and
+    /// outputs (records only read by `Single`, `First` and `Last`, outputs only written by
+    /// `Single` and `Last`), the records with every channel on the fast path.
+    #[inline(always)]
+    unsafe fn mac_seg(_x: &[*const Self], _filters: *const Self, _stride: usize, _nb: usize, _part: *mut i64, _seg: Seg, _rq: Requantize) {
+        unreachable!()
+    }
+
+    /// Copies the 16 bytes at `src`, any alignment, to `dst`.
+    ///
+    /// # Safety
+    /// Only when [`Mac::SIMD`]. The 32 bytes from `src` rounded down to a multiple of 16 are
+    /// readable; `dst` addresses 16 writable, 16-byte aligned bytes.
+    #[inline(always)]
+    unsafe fn copy16(_src: *const Self, _dst: *mut Self) {
         unreachable!()
     }
 
@@ -204,6 +256,154 @@ impl Mac for i8 {
                 "ee.vld.128.ip q1, {f}, 16",
                 "3:",
                 "ee.vmulas.s8.accx q0, q1"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[inline(always)]
+    unsafe fn mac_seg(x: &[*const i8], filters: *const i8, stride: usize, nb: usize, part: *mut i64, seg: Seg, rq: Requantize) {
+        // The inputs sit in q0..q5 for all filters; only weights load (q6/q7 alternate, each
+        // loaded two instructions before its multiply), and a filter's last weight load jumps
+        // to the next filter (`inc`). With an even chunk count the next filter's first two
+        // weights load in this one's last multiplies (`pre` before the first filter, `last`
+        // without them for the last); odd counts flip q6/q7 between filters, so each filter
+        // loads its own (`pre` empty, `body` = `last`). Partial sums cross segments as raw
+        // ACCX (ee.ld/st.accx); the first segment starts ACCX at the channel's offset. A sum
+        // that ends here is read into `x` and requantized during the next filter's
+        // multiplies (Requant::fast_xtensa's formula; the offset is already in the sum but for
+        // `Single`); the last filter's requant follows the loop. After the input loads `xp`
+        // holds 0 (srs's shift); `nb` is scratch once LOOPNEZ has read it. LOOPNEZ: see
+        // `mac_simd`; nothing else loops in here.
+        macro_rules! requant {
+            () => {
+                concat!(
+                    "l32i.n {m}, {ch}, 8\n",
+                    "slli {x}, {x}, 2\n",
+                    "mulsh {x}, {x}, {m}\n",
+                    "l32i {m}, {ch}, 24\n",
+                    "l32i {nb}, {ch}, 20\n",
+                    "ssr {m}\n",
+                    "add.n {m}, {x}, {nb}\n",
+                    "srai {x}, {x}, 31\n",
+                    "addx2 {x}, {x}, {m}\n",
+                    "sra {x}, {x}\n",
+                    "add.n {x}, {x}, {zp}\n",
+                    "max {x}, {x}, {low}\n",
+                    "min {x}, {x}, {high}\n",
+                    "s8i {x}, {o}, 0\n",
+                    "addi.n {o}, {o}, 1\n",
+                    "addi {ch}, {ch}, 32"
+                )
+            };
+        }
+        macro_rules! seg {
+            ([$($x:literal),+], [$($pre:literal),*], [$($body:literal),+], [$($last:literal),+]) => {
+                match seg {
+                    Seg::Single => seg!(@ nb - 2, [$($x),+], [
+                        $($pre,)* "ee.zero.accx", $($body,)+ "ee.srs.accx {x}, {xp}, 0",
+                        "loopnez {nb}, 1f",
+                        "ee.zero.accx", "l32i.n {m}, {ch}, 0", "add.n {x}, {x}, {m}", requant!(), $($body,)+ "ee.srs.accx {x}, {xp}, 0",
+                        "1:",
+                        "ee.zero.accx", "l32i.n {m}, {ch}, 0", "add.n {x}, {x}, {m}", requant!(), $($last,)+ "ee.srs.accx {x}, {xp}, 0",
+                        "l32i.n {m}, {ch}, 0", "add.n {x}, {x}, {m}", requant!()
+                    ]),
+                    Seg::First => seg!(@ nb - 1, [$($x),+], [
+                        $($pre,)* "loopnez {nb}, 1f", "ee.ld.accx.ip {ch}, 32", $($body,)+ "ee.st.accx.ip {p}, 8", "1:",
+                        "ee.ld.accx.ip {ch}, 32", $($last,)+ "ee.st.accx.ip {p}, 8"
+                    ]),
+                    Seg::Middle => seg!(@ nb - 1, [$($x),+], [
+                        $($pre,)* "loopnez {nb}, 1f", "ee.ld.accx.ip {p}, 0", $($body,)+ "ee.st.accx.ip {p}, 8", "1:",
+                        "ee.ld.accx.ip {p}, 0", $($last,)+ "ee.st.accx.ip {p}, 8"
+                    ]),
+                    Seg::Last => seg!(@ nb - 2, [$($x),+], [
+                        $($pre,)* "ee.ld.accx.ip {p}, 8", $($body,)+ "ee.srs.accx {x}, {xp}, 0",
+                        "loopnez {nb}, 1f",
+                        "ee.ld.accx.ip {p}, 8", requant!(), $($body,)+ "ee.srs.accx {x}, {xp}, 0",
+                        "1:",
+                        "ee.ld.accx.ip {p}, 8", requant!(), $($last,)+ "ee.srs.accx {x}, {xp}, 0",
+                        requant!()
+                    ]),
+                }
+            };
+            (@ $count:expr, [$($x:literal),+], [$($code:expr),+]) => {
+                unsafe {
+                    core::arch::asm!(
+                        $($x,)+
+                        "movi.n {xp}, 0",
+                        $($code,)+
+                        "# {p} {ch} {zp} {low} {high} {o} {m}", // operands some segments leave unused
+                        xp = inout(reg) x.as_ptr() => _,
+                        nb = inout(reg) $count => _,
+                        inc = in(reg) stride - 16 * (x.len() - 1),
+                        p = inout(reg) part => _,
+                        f = inout(reg) filters => _,
+                        ch = inout(reg) rq.ch => _,
+                        zp = in(reg) rq.zp,
+                        low = in(reg) rq.low,
+                        high = in(reg) rq.high,
+                        o = inout(reg) rq.out => _,
+                        x = out(reg) _,
+                        m = out(reg) _,
+                        options(nostack),
+                    )
+                }
+            };
+        }
+        // Per chunk count: the input loads, then `pre`, `body`, `last` (see above).
+        match x.len() {
+            1 => seg!(
+                ["l32i.n {x}, {xp}, 0", "ee.vld.128.ip q0, {x}, 0"],
+                [],
+                ["ee.vld.128.xp q6, {f}, {inc}", "ee.vmulas.s8.accx q0, q6"],
+                ["ee.vld.128.xp q6, {f}, {inc}", "ee.vmulas.s8.accx q0, q6"]
+            ),
+            2 => seg!(
+                ["l32i.n {x}, {xp}, 0", "ee.vld.128.ip q0, {x}, 0", "l32i.n {x}, {xp}, 4", "ee.vld.128.ip q1, {x}, 0"],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.xp q7, {f}, {inc}"],
+                ["ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.xp q7, {f}, {inc}, q1, q7"],
+                ["ee.vmulas.s8.accx q0, q6", "ee.vmulas.s8.accx q1, q7"]
+            ),
+            3 => seg!(
+                ["l32i.n {x}, {xp}, 0", "ee.vld.128.ip q0, {x}, 0", "l32i.n {x}, {xp}, 4", "ee.vld.128.ip q1, {x}, 0", "l32i.n {x}, {xp}, 8", "ee.vld.128.ip q2, {x}, 0"],
+                [],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.ip q7, {f}, 16", "ee.vmulas.s8.accx.ld.xp q6, {f}, {inc}, q0, q6", "ee.vmulas.s8.accx q1, q7", "ee.vmulas.s8.accx q2, q6"],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.ip q7, {f}, 16", "ee.vmulas.s8.accx.ld.xp q6, {f}, {inc}, q0, q6", "ee.vmulas.s8.accx q1, q7", "ee.vmulas.s8.accx q2, q6"]
+            ),
+            4 => seg!(
+                ["l32i.n {x}, {xp}, 0", "ee.vld.128.ip q0, {x}, 0", "l32i.n {x}, {xp}, 4", "ee.vld.128.ip q1, {x}, 0", "l32i.n {x}, {xp}, 8", "ee.vld.128.ip q2, {x}, 0", "l32i.n {x}, {xp}, 12", "ee.vld.128.ip q3, {x}, 0"],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.ip q7, {f}, 16"],
+                ["ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.xp q7, {f}, {inc}, q1, q7", "ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q2, q6", "ee.vmulas.s8.accx.ld.ip q7, {f}, 16, q3, q7"],
+                ["ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.xp q7, {f}, {inc}, q1, q7", "ee.vmulas.s8.accx q2, q6", "ee.vmulas.s8.accx q3, q7"]
+            ),
+            5 => seg!(
+                ["l32i.n {x}, {xp}, 0", "ee.vld.128.ip q0, {x}, 0", "l32i.n {x}, {xp}, 4", "ee.vld.128.ip q1, {x}, 0", "l32i.n {x}, {xp}, 8", "ee.vld.128.ip q2, {x}, 0", "l32i.n {x}, {xp}, 12", "ee.vld.128.ip q3, {x}, 0", "l32i.n {x}, {xp}, 16", "ee.vld.128.ip q4, {x}, 0"],
+                [],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.ip q7, {f}, 16", "ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.ip q7, {f}, 16, q1, q7", "ee.vmulas.s8.accx.ld.xp q6, {f}, {inc}, q2, q6", "ee.vmulas.s8.accx q3, q7", "ee.vmulas.s8.accx q4, q6"],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.ip q7, {f}, 16", "ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.ip q7, {f}, 16, q1, q7", "ee.vmulas.s8.accx.ld.xp q6, {f}, {inc}, q2, q6", "ee.vmulas.s8.accx q3, q7", "ee.vmulas.s8.accx q4, q6"]
+            ),
+            _ => seg!(
+                ["l32i.n {x}, {xp}, 0", "ee.vld.128.ip q0, {x}, 0", "l32i.n {x}, {xp}, 4", "ee.vld.128.ip q1, {x}, 0", "l32i.n {x}, {xp}, 8", "ee.vld.128.ip q2, {x}, 0", "l32i.n {x}, {xp}, 12", "ee.vld.128.ip q3, {x}, 0", "l32i.n {x}, {xp}, 16", "ee.vld.128.ip q4, {x}, 0", "l32i.n {x}, {xp}, 20", "ee.vld.128.ip q5, {x}, 0"],
+                ["ee.vld.128.ip q6, {f}, 16", "ee.vld.128.ip q7, {f}, 16"],
+                ["ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.ip q7, {f}, 16, q1, q7", "ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q2, q6", "ee.vmulas.s8.accx.ld.xp q7, {f}, {inc}, q3, q7", "ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q4, q6", "ee.vmulas.s8.accx.ld.ip q7, {f}, 16, q5, q7"],
+                ["ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q0, q6", "ee.vmulas.s8.accx.ld.ip q7, {f}, 16, q1, q7", "ee.vmulas.s8.accx.ld.ip q6, {f}, 16, q2, q6", "ee.vmulas.s8.accx.ld.xp q7, {f}, {inc}, q3, q7", "ee.vmulas.s8.accx q4, q6", "ee.vmulas.s8.accx q5, q7"]
+            ),
+        }
+    }
+
+    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[inline(always)]
+    unsafe fn copy16(src: *const i8, dst: *mut i8) {
+        // The two aligned blocks around `src`, shifted by its offset in the first (SAR_BYTE).
+        unsafe {
+            core::arch::asm!(
+                "ee.ld.128.usar.ip q0, {s}, 16",
+                "ee.vld.128.ip q1, {s}, 0",
+                "ee.src.q q0, q0, q1",
+                "ee.vst.128.ip q0, {d}, 0",
+                s = inout(reg) src => _,
+                d = inout(reg) dst => _,
+                options(nostack),
             );
         }
     }

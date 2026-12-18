@@ -434,7 +434,8 @@ fn model_from_tflite(buf: &[u8], item: &ItemStruct) -> TokenStream {
         }
 
         if eligible {
-            Some(build_pingpong_body(&steps, &input_shape, &input_type))
+            let quant = quote!(t.scale = [#(#input_scale),*]; t.zero_point = [#(#input_zero_point),*];);
+            Some(build_pingpong_body(&steps, &input_shape, &input_type, quant))
         } else {
             None
         }
@@ -463,12 +464,32 @@ fn model_from_tflite(buf: &[u8], item: &ItemStruct) -> TokenStream {
         _ => unimplemented!(),
     };
 
-    let predict_inner_body = match buffer_reuse_body {
-        Some(body) => body,
-        None => quote! {
-            #layers
-            input
-        },
+    // `predict_inner_with` lets the caller write the input in place, in the first ping-pong
+    // buffer: no input-sized argument or copy on the stack (`predict_inner` takes it by value).
+    let input_type_path = quote!(microflow::tensor::#input_tensor<#input_type, #(#input_shape),*, 1usize>);
+    let output_type_path = quote!(microflow::tensor::#output_tensor<#output_type, #(#output_shape),*, 1usize>);
+    let (predict_inner_body, predict_inner_with_body) = match buffer_reuse_body {
+        Some(body) => (quote!(Self::predict_inner_with(|t| *t = input)), body),
+        None => {
+            let zero = match input_shape.len() {
+                4 => {
+                    let ch = input_shape[3];
+                    quote!(core::array::from_fn(|_| microflow::buffer::Buffer2D::from_element([0 as #input_type; #ch])))
+                }
+                _ => quote!(microflow::buffer::Buffer2D::from_element(0 as #input_type)),
+            };
+            (
+                quote! {
+                    #layers
+                    input
+                },
+                quote! {
+                    let mut input = microflow::tensor::#input_tensor::new(#zero, [#(#input_scale),*], [#(#input_zero_point),*]);
+                    fill(&mut input);
+                    Self::predict_inner(input)
+                },
+            )
+        }
     };
 
     let ts = quote! {
@@ -484,8 +505,14 @@ fn model_from_tflite(buf: &[u8], item: &ItemStruct) -> TokenStream {
                 Self::predict_inner(input).dequantize()
             }
 
-            fn predict_inner(input: microflow::tensor::#input_tensor<#input_type, #(#input_shape),*, 1usize>) -> microflow::tensor::#output_tensor<#output_type, #(#output_shape),*, 1usize> {
+            fn predict_inner(input: #input_type_path) -> #output_type_path {
                 #predict_inner_body
+            }
+
+            /// [`Self::predict_inner`] on an input `fill` writes in place; its scale and zero
+            /// point are the model's.
+            fn predict_inner_with(fill: impl FnOnce(&mut #input_type_path)) -> #output_type_path {
+                #predict_inner_with_body
             }
         }
     };
@@ -507,6 +534,7 @@ fn build_pingpong_body(
     steps: &[Box<dyn BufferReuse>],
     input_shape: &[usize],
     input_type: &TokenStream2,
+    input_quant: TokenStream2,
 ) -> TokenStream2 {
     // shapes[0] = model input, shapes[k] = output of operator k (1-indexed).
     let mut shapes: Vec<Vec<usize>> = vec![input_shape.to_vec()];
@@ -617,8 +645,8 @@ fn build_pingpong_body(
         #enum_def
         #consts
         #step_fns
-        // `buf_b`'s initial value is overwritten by the first step; build it from
-        // a rodata const so the placeholder costs no stack.
+        // `buf_a` starts zeroed for `fill`; `buf_b`'s initial value is overwritten by the
+        // first step. Both from a rodata const, so neither costs a stack temporary.
         const ZERO_BUF_IN: Buf = Buf::#in_variant(
             microflow::tensor::Tensor4D::new(
                 [nalgebra::Matrix::from_array_storage(nalgebra::ArrayStorage(
@@ -628,7 +656,14 @@ fn build_pingpong_body(
                 [0 as #input_type],
             ),
         );
-        let mut buf_a = Buf::#in_variant(input);
+        let mut buf_a = ZERO_BUF_IN;
+        match &mut buf_a {
+            Buf::#in_variant(t) => {
+                #input_quant
+                fill(t)
+            }
+            _ => ::core::unreachable!(),
+        }
         let mut buf_b = ZERO_BUF_IN;
         #calls
         let input = match #final_buf {

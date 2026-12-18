@@ -198,13 +198,23 @@ pub fn conv_2d_into<
             };
             let mut acc = [0i32; FILTERS_BATCHES];
             if simd {
-                let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
                 // SAFETY: `simd` checked the SIMD unit, 16-byte aligned input and filters
-                // and channels a multiple of 16, so every run (input, border copy, filter)
-                // is aligned, FILTERS_ROWS * INPUT_CHANS long, and in bounds; the filters
-                // are contiguous (no skip).
+                // and channels a multiple of 16, so every run (input, border copy, patch,
+                // filter) is aligned, FILTERS_ROWS * INPUT_CHANS (patch: x FILTERS_COLS) long,
+                // and in bounds; the filters are contiguous (no skip).
                 let first = filters.buffer[0].as_slice().as_flattened().as_ptr();
-                unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+                if INPUT_CHANS == 16 && FILTERS_COLS > 1 {
+                    // 16 channels make 3-chunk columns, where each column's setup dominates:
+                    // copied into one run (im2col, same order as the filter), a pixel is one
+                    // column. A 16-channel conv with 32 filters -13%, with 16 unchanged.
+                    let patch: Aligned16<[[[T; INPUT_CHANS]; FILTERS_ROWS]; FILTERS_COLS]> =
+                        Aligned16(array::from_fn(|kc| cols[kc].try_into().unwrap()));
+                    let run = [patch.0.as_ptr().cast::<T>()];
+                    unsafe { T::mac_simd(&run, FILTERS_COLS * FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+                } else {
+                    let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
+                    unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+                }
             } else if FILTERS_ROWS * FILTERS_COLS == 1 {
                 // 1x1: one flat run. Measured faster here than Mac::mac's fixed-length loop
                 // (17 and 33 channels 40-44 vs 58-74 ns per MAC).

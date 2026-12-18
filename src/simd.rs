@@ -53,6 +53,16 @@ pub trait Mac: Copy + SubsetOf<i32> {
         unreachable!()
     }
 
+    /// `out[l] = max_t taps[t][offset + l]` for the 16 lanes `l` (max pool).
+    ///
+    /// # Safety
+    /// Only when [`Mac::SIMD`]. `taps` holds at least one pointer; every `taps[t] + offset`
+    /// and `out` address 16 readable (writable), 16-byte aligned bytes.
+    #[inline(always)]
+    unsafe fn max_lanes(_taps: &[*const Self], _offset: usize, _out: *mut Self) {
+        unreachable!()
+    }
+
     /// Depthwise lanes: `out[l] = sum_t taps[t][offset + l] * w[t * w_stride + l]` for the 16
     /// lanes `l`, on the SIMD unit's 16-lane accumulator.
     ///
@@ -110,40 +120,116 @@ impl Mac for i8 {
         // safe because rustc emits none for this target (none in the e2e build) and the
         // exception handler saves LBEG/LEND/LCOUNT. The column count is 0 after its loop:
         // the srs shift register.
-        unsafe {
-            core::arch::asm!(
-                "1:",
-                "ee.zero.accx",
-                "mov.n {cp}, {cols}",
-                "mov.n {k}, {ncols}",
-                "2:",
-                "l32i.n {a}, {cp}, 0",
-                "addi.n {cp}, {cp}, 4",
+        // From 4 chunks a column, two chunks are in flight (q0/q1, q2/q3), so no multiply uses
+        // a register loaded by the instruction just before it: N1 -8.4 ms, its 32/64-channel
+        // convs -7%. Shorter columns keep one pair (two pairs made 2-3 chunk columns 3-6% slower).
+        macro_rules! dot {
+            ($more:expr, $($column:literal),+) => {
+                unsafe {
+                    core::arch::asm!(
+                        "1:",
+                        "ee.zero.accx",
+                        "mov.n {cp}, {cols}",
+                        "mov.n {k}, {ncols}",
+                        "2:",
+                        "l32i.n {a}, {cp}, 0",
+                        "addi.n {cp}, {cp}, 4",
+                        $($column),+,
+                        "addi.n {k}, {k}, -1",
+                        "bnez {k}, 2b",
+                        "ee.srs.accx {a}, {k}, 0",
+                        "s32i.n {a}, {o}, 0",
+                        "addi.n {o}, {o}, 4",
+                        "add.n {f}, {f}, {skip}",
+                        "addi.n {b}, {b}, -1",
+                        "bnez {b}, 1b",
+                        cols = in(reg) cols.as_ptr(),
+                        ncols = in(reg) cols.len(),
+                        more = in(reg) $more,
+                        skip = in(reg) skip,
+                        cp = out(reg) _,
+                        k = out(reg) _,
+                        f = inout(reg) filters => _,
+                        a = out(reg) _,
+                        o = inout(reg) out.as_mut_ptr() => _,
+                        b = inout(reg) out.len() => _,
+                        options(nostack),
+                    )
+                }
+            };
+        }
+        let chunks = n / 16;
+        if chunks >= 4 && chunks % 2 == 0 {
+            dot!(
+                (chunks - 2) / 2,
+                "ee.vld.128.ip q0, {a}, 16",
+                "ee.vld.128.ip q1, {f}, 16",
+                "ee.vld.128.ip q2, {a}, 16",
+                "ee.vld.128.ip q3, {f}, 16",
+                "loopnez {more}, 3f",
+                "ee.vmulas.s8.accx.ld.ip q0, {a}, 16, q0, q1",
+                "ee.vld.128.ip q1, {f}, 16",
+                "ee.vmulas.s8.accx.ld.ip q2, {a}, 16, q2, q3",
+                "ee.vld.128.ip q3, {f}, 16",
+                "3:",
+                "ee.vmulas.s8.accx q0, q1",
+                "ee.vmulas.s8.accx q2, q3"
+            );
+        } else if chunks >= 5 {
+            // Odd: the pairs loop, then one more chunk loads while the last three multiply.
+            dot!(
+                (chunks - 3) / 2,
+                "ee.vld.128.ip q0, {a}, 16",
+                "ee.vld.128.ip q1, {f}, 16",
+                "ee.vld.128.ip q2, {a}, 16",
+                "ee.vld.128.ip q3, {f}, 16",
+                "loopnez {more}, 3f",
+                "ee.vmulas.s8.accx.ld.ip q0, {a}, 16, q0, q1",
+                "ee.vld.128.ip q1, {f}, 16",
+                "ee.vmulas.s8.accx.ld.ip q2, {a}, 16, q2, q3",
+                "ee.vld.128.ip q3, {f}, 16",
+                "3:",
+                "ee.vmulas.s8.accx.ld.ip q0, {a}, 16, q0, q1",
+                "ee.vld.128.ip q1, {f}, 16",
+                "ee.vmulas.s8.accx q2, q3",
+                "ee.vmulas.s8.accx q0, q1"
+            );
+        } else {
+            dot!(
+                chunks - 1,
                 "ee.vld.128.ip q0, {a}, 16",
                 "ee.vld.128.ip q1, {f}, 16",
                 "loopnez {more}, 3f",
                 "ee.vmulas.s8.accx.ld.ip q0, {a}, 16, q0, q1",
                 "ee.vld.128.ip q1, {f}, 16",
                 "3:",
-                "ee.vmulas.s8.accx q0, q1",
-                "addi.n {k}, {k}, -1",
-                "bnez {k}, 2b",
-                "ee.srs.accx {a}, {k}, 0",
-                "s32i.n {a}, {o}, 0",
-                "addi.n {o}, {o}, 4",
-                "add.n {f}, {f}, {skip}",
-                "addi.n {b}, {b}, -1",
-                "bnez {b}, 1b",
-                cols = in(reg) cols.as_ptr(),
-                ncols = in(reg) cols.len(),
-                more = in(reg) n / 16 - 1,
-                skip = in(reg) skip,
-                cp = out(reg) _,
-                k = out(reg) _,
-                f = inout(reg) filters => _,
+                "ee.vmulas.s8.accx q0, q1"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[inline(always)]
+    unsafe fn max_lanes(taps: &[*const i8], offset: usize, out: *mut i8) {
+        // Signed 16-lane max over the taps, then one store.
+        unsafe {
+            core::arch::asm!(
+                "l32i.n {a}, {tp}, 0",
+                "add.n {a}, {a}, {off}",
+                "ee.vld.128.ip q0, {a}, 0",
+                "loopnez {more}, 2f",
+                "l32i.n {a}, {tp}, 4",
+                "addi.n {tp}, {tp}, 4",
+                "add.n {a}, {a}, {off}",
+                "ee.vld.128.ip q1, {a}, 0",
+                "ee.vmax.s8 q0, q0, q1",
+                "2:",
+                "ee.vst.128.ip q0, {o}, 0",
+                tp = inout(reg) taps.as_ptr() => _,
+                more = in(reg) taps.len() - 1,
+                off = in(reg) offset,
                 a = out(reg) _,
-                o = inout(reg) out.as_mut_ptr() => _,
-                b = inout(reg) out.len() => _,
+                o = inout(reg) out => _,
                 options(nostack),
             );
         }

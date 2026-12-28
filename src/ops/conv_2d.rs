@@ -6,7 +6,9 @@ use crate::activation::{relu, relu6, FusedActivation};
 use crate::buffer::Buffer2D;
 use crate::ops::{fill_pixels, fill_pixels_in_place};
 use crate::quantize::{multiply_by_quantized_multiplier, quantize, saturating_cast, Quantized, Requant};
-use crate::simd::{aligned16, Aligned16, Mac, Requantize, Seg};
+use crate::simd::{aligned16, Aligned16, Mac};
+#[cfg(feature = "simd")]
+use crate::simd::{Requantize, Seg};
 use crate::tensor::{same_pad_before, Tensor4D, TensorView, TensorViewPadding};
 
 pub struct Conv2DOptions {
@@ -163,6 +165,7 @@ pub fn conv_2d_into<
             && aligned16(filters.buffer[0].as_slice().as_ptr());
         // Patch only for real kernels: a 1x1 over a few channels is 3-8 MACs an output, less
         // than building the padded patch (Nano-U's 1x1 3->4 and 4->1 ran 1.2-1.9x slower).
+        #[cfg(feature = "simd")]
         if T::SIMD && !simd && FILTERS_ROWS * FILTERS_COLS > 1 && FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS <= PATCH {
             conv_patch(output, input, filters, &requant, (pad_rows, pad_cols), options.strides);
             #[cfg(feature = "profiling")]
@@ -173,6 +176,7 @@ pub fn conv_2d_into<
         // segments of up to 6 held in registers, each streaming all filters: `segs - 1` of `n`
         // chunks, then `tail`. Constants, so each call keeps one asm variant (computed out here
         // and captured, they were run-time values in the per-pixel closure).
+        #[cfg(feature = "simd")]
         const fn segments(k: usize) -> (usize, usize, usize) {
             let segs = k.div_ceil(6);
             if segs == 0 {
@@ -181,12 +185,14 @@ pub fn conv_2d_into<
             let n = k.div_ceil(segs);
             (segs, n, k - n * (segs - 1))
         }
+        #[cfg(feature = "simd")]
         let blocked = simd
             && requant.fused().is_some()
             && const {
                 let k = FILTERS_ROWS * FILTERS_COLS * INPUT_CHANS / 16;
                 k >= 1 && FILTERS_BATCHES >= 2
             };
+        #[cfg(feature = "simd")]
         let zp_run = Aligned16([zero_point; INPUT_CHANS]);
         let pixel = |i: usize, j: usize, dst: &mut [T; FILTERS_BATCHES]| {
             let r0 = (i * options.strides.0) as isize - pad_rows as isize;
@@ -195,6 +201,7 @@ pub fn conv_2d_into<
                 && c0 >= 0
                 && r0 as usize + FILTERS_ROWS <= INPUT_ROWS
                 && c0 as usize + FILTERS_COLS <= INPUT_COLS;
+            #[cfg(feature = "simd")]
             if let (true, Some((ch, zp, low, high))) = (blocked, requant.fused()) {
                 let per_tap = INPUT_CHANS / 16;
                 let k = FILTERS_ROWS * FILTERS_COLS * per_tap;
@@ -282,9 +289,12 @@ pub fn conv_2d_into<
                 // and channels a multiple of 16, so every run (input, border copy, filter) is
                 // aligned, FILTERS_ROWS * INPUT_CHANS long, and in bounds; the filters are
                 // contiguous (no skip).
-                let first = filters.buffer[0].as_slice().as_flattened().as_ptr();
-                let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
-                unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+                #[cfg(feature = "simd")]
+                {
+                    let first = filters.buffer[0].as_slice().as_flattened().as_ptr();
+                    let ptrs: [*const T; FILTERS_COLS] = array::from_fn(|kc| cols[kc].as_ptr().cast());
+                    unsafe { T::mac_simd(&ptrs, FILTERS_ROWS * INPUT_CHANS, first, 0, &mut acc) };
+                }
             } else if FILTERS_ROWS * FILTERS_COLS == 1 {
                 // 1x1: one flat run. Measured faster here than Mac::mac's fixed-length loop
                 // (17 and 33 channels 40-44 vs 58-74 ns per MAC).
@@ -384,9 +394,11 @@ pub fn conv_2d_into<
 }
 
 /// Longest patch (filter rows x cols x input channels) [`conv_patch`] handles.
+#[cfg(feature = "simd")]
 const PATCH: usize = 64;
 
 /// Bytes a kernel column of `col` bytes takes in [`conv_patch`]'s patch, `cols` columns.
+#[cfg(feature = "simd")]
 const fn slot(col: usize, cols: usize) -> usize {
     if col <= 16 && cols * 16 <= PATCH { 16 } else { col }
 }
@@ -397,6 +409,7 @@ const fn slot(col: usize, cols: usize) -> usize {
 /// fits (one unaligned 16-byte copy fills it inside the input; the bytes past the column meet
 /// zero weights), else the columns are packed and the run zero-padded. Taps on padding hold the
 /// input zero point, as in the main path.
+#[cfg(feature = "simd")]
 #[inline(never)]
 #[allow(clippy::type_complexity)]
 fn conv_patch<

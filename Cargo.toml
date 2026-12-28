@@ -43,6 +43,10 @@ multicore = []
 # installs a timestamp hook and reads the per-layer table back. No effect on
 # results; adds two timestamp reads per layer when enabled.
 profiling = []
+# ESP32-S3 SIMD kernels (PIE vector unit, inline asm; also the requant asm loop on any
+# xtensa). Off by default: they are the crate's unsafe code (see the `forbid(unsafe_code)`
+# in lib.rs). Without it every target runs the safe scalar kernels, same results.
+simd = []
 
 [dependencies]
 microflow-macros = { version = "0.1", path = "microflow-macros" }

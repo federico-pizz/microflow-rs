@@ -185,8 +185,10 @@ pub fn depthwise_conv_2d_into<
             };
             let mut acc = [0i32; WEIGHTS_CHANS];
             if simd {
+                #[cfg(feature = "simd")]
                 let ptrs: [[*const T; WEIGHTS_ROWS]; WEIGHTS_COLS] =
                     array::from_fn(|kc| array::from_fn(|kr| taps[kc][kr].as_ptr()));
+                #[cfg(feature = "simd")]
                 for (g, lanes) in acc.chunks_exact_mut(16).enumerate() {
                     // SAFETY: `simd` checked the SIMD unit, at most 25 taps, channels a
                     // multiple of 16 and 16-byte aligned input and weights (so every pixel,

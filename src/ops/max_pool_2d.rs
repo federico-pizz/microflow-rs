@@ -6,7 +6,9 @@ use simba::scalar::SupersetOf;
 use crate::activation::{relu, relu6, FusedActivation};
 use crate::buffer::Buffer2D;
 use crate::quantize::{quantize, requantize, Quantized};
-use crate::simd::{aligned16, Mac};
+#[cfg(feature = "simd")]
+use crate::simd::aligned16;
+use crate::simd::Mac;
 use crate::tensor::{same_pad_before, Tensor4D, TensorView, TensorViewPadding};
 
 pub struct MaxPool2DOptions {
@@ -112,15 +114,18 @@ pub fn max_pool_2d_into<
         };
         let pixels = input.buffer[0].as_slice();
         // Interior windows on the SIMD unit, 16 channels a max instruction (N1's pool: 5.25 -> 0.43 ms).
+        #[cfg(feature = "simd")]
         let simd = T::SIMD
             && INPUT_CHANS % 16 == 0
             && aligned16(pixels.as_ptr())
             && aligned16(buffer.as_slice().as_ptr());
+        #[cfg(feature = "simd")]
         let clamp = low != T::min_value() || high != T::max_value();
         for j in 0..OUTPUT_COLS {
             for i in 0..OUTPUT_ROWS {
                 let r0 = (i * options.strides.0) as isize - pad_rows as isize;
                 let c0 = (j * options.strides.1) as isize - pad_cols as isize;
+                #[cfg(feature = "simd")]
                 if simd
                     && r0 >= 0
                     && c0 >= 0

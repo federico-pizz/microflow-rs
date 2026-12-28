@@ -1,5 +1,5 @@
-//! Multiply-accumulate of int8 runs: the inner loop of conv. On the ESP32-S3 (target feature
-//! `esp32s3ops`) `i8` uses the PIE SIMD unit, 16 multiply-adds per instruction; elsewhere,
+//! Multiply-accumulate of int8 runs: the inner loop of conv. With the `simd` feature on the
+//! ESP32-S3 (target feature `esp32s3ops`) `i8` uses the PIE SIMD unit, 16 multiply-adds per instruction; elsewhere,
 //! and for `u8`, a scalar loop. Both give the same i32.
 
 use simba::scalar::{SubsetOf, SupersetOf};
@@ -74,6 +74,7 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// Only when [`Mac::SIMD`]. `cols` and `out` hold at least one element; each column
     /// points to `n` readable bytes, each filter to `cols.len() * n`; all 16-byte aligned; `n`
     /// a positive multiple of 16, `skip` of 16 too.
+    #[cfg(feature = "simd")]
     #[inline(always)]
     unsafe fn mac_simd(_cols: &[*const Self], _n: usize, _filters: *const Self, _skip: usize, _out: &mut [i32]) {
         unreachable!()
@@ -90,6 +91,7 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// `First` or `Middle` segment before it is read; `rq` holds `nb` channel records and
     /// outputs (records only read by `Single`, `First` and `Last`, outputs only written by
     /// `Single` and `Last`), the records with every channel on the fast path.
+    #[cfg(feature = "simd")]
     #[inline(always)]
     unsafe fn mac_seg(_x: &[*const Self], _filters: *const Self, _stride: usize, _nb: usize, _part: *mut i64, _seg: Seg, _rq: Requantize) {
         unreachable!()
@@ -100,6 +102,7 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// # Safety
     /// Only when [`Mac::SIMD`]. The 32 bytes from `src` rounded down to a multiple of 16 are
     /// readable; `dst` addresses 16 writable, 16-byte aligned bytes.
+    #[cfg(feature = "simd")]
     #[inline(always)]
     unsafe fn copy16(_src: *const Self, _dst: *mut Self) {
         unreachable!()
@@ -110,6 +113,7 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// # Safety
     /// Only when [`Mac::SIMD`]. `taps` holds at least one pointer; every `taps[t] + offset`
     /// and `out` address 16 readable (writable), 16-byte aligned bytes.
+    #[cfg(feature = "simd")]
     #[inline(always)]
     unsafe fn max_lanes(_taps: &[*const Self], _offset: usize, _out: *mut Self) {
         unreachable!()
@@ -122,6 +126,7 @@ pub trait Mac: Copy + SubsetOf<i32> {
     /// Only when [`Mac::SIMD`]. `taps` holds 1 to 25 pointers (each lane stays within 20
     /// bits); every `taps[t] + offset` and `w + t * w_stride` addresses 16 readable, 16-byte
     /// aligned bytes.
+    #[cfg(feature = "simd")]
     #[inline(always)]
     unsafe fn mac_lanes(
         _taps: &[*const Self],
@@ -157,9 +162,9 @@ pub fn qacc_lanes(raw: &[u32; 16], out: &mut [i32]) {
 impl Mac for u8 {}
 
 impl Mac for i8 {
-    const SIMD: bool = cfg!(all(target_arch = "xtensa", target_feature = "esp32s3ops"));
+    const SIMD: bool = cfg!(all(feature = "simd", target_arch = "xtensa", target_feature = "esp32s3ops"));
 
-    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[cfg(all(feature = "simd", target_arch = "xtensa", target_feature = "esp32s3ops"))]
     #[inline(always)]
     unsafe fn mac_simd(cols: &[*const i8], n: usize, filters: *const i8, skip: usize, out: &mut [i32]) {
         // One block for all filters, so the per-output cost is a few instructions. Per
@@ -260,7 +265,7 @@ impl Mac for i8 {
         }
     }
 
-    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[cfg(all(feature = "simd", target_arch = "xtensa", target_feature = "esp32s3ops"))]
     #[inline(always)]
     unsafe fn mac_seg(x: &[*const i8], filters: *const i8, stride: usize, nb: usize, part: *mut i64, seg: Seg, rq: Requantize) {
         // The inputs sit in q0..q5 for all filters; only weights load (q6/q7 alternate, each
@@ -391,7 +396,7 @@ impl Mac for i8 {
         }
     }
 
-    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[cfg(all(feature = "simd", target_arch = "xtensa", target_feature = "esp32s3ops"))]
     #[inline(always)]
     unsafe fn copy16(src: *const i8, dst: *mut i8) {
         // The two aligned blocks around `src`, shifted by its offset in the first (SAR_BYTE).
@@ -408,7 +413,7 @@ impl Mac for i8 {
         }
     }
 
-    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[cfg(all(feature = "simd", target_arch = "xtensa", target_feature = "esp32s3ops"))]
     #[inline(always)]
     unsafe fn max_lanes(taps: &[*const i8], offset: usize, out: *mut i8) {
         // Signed 16-lane max over the taps, then one store.
@@ -435,7 +440,7 @@ impl Mac for i8 {
         }
     }
 
-    #[cfg(all(target_arch = "xtensa", target_feature = "esp32s3ops"))]
+    #[cfg(all(feature = "simd", target_arch = "xtensa", target_feature = "esp32s3ops"))]
     #[inline(always)]
     unsafe fn mac_lanes(taps: &[*const i8], offset: usize, w: *const i8, w_stride: usize, out: &mut [i32; 16]) {
         let mut raw = Aligned16([0u32; 16]);

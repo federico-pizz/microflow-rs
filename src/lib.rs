@@ -5,6 +5,8 @@
 //! A robust and efficient TinyML inference engine for embedded systems.
 
 #![no_std]
+// Unsafe code lives only behind opt-in features: the default build is checked free of it.
+#![cfg_attr(not(any(feature = "simd", feature = "multicore", feature = "profiling")), forbid(unsafe_code))]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub use microflow_macros::*;

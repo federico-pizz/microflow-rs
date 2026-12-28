@@ -199,7 +199,7 @@ impl<const N: usize> Requant<N> {
     /// channel in the fast path's range, no per-output range check.
     #[inline(always)]
     pub fn apply_all<T: Quantized>(&self, acc: &[i32; N]) -> [T; N] {
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(all(feature = "simd", target_arch = "xtensa"))]
         if self.all_fast && size_of::<T>() == 1 && N > 0 {
             return self.fast_xtensa(acc);
         }
@@ -213,7 +213,7 @@ impl<const N: usize> Requant<N> {
     /// The all-fast loop of [`Requant::apply_all`], scheduled by hand: LLVM's version took 41
     /// cycles an output (address arithmetic, loads and the multiply used at once). Same
     /// formula as [`fast`], then the zero point, the clamp and a byte store.
-    #[cfg(target_arch = "xtensa")]
+    #[cfg(all(feature = "simd", target_arch = "xtensa"))]
     #[inline(always)]
     fn fast_xtensa<T: Quantized>(&self, acc: &[i32; N]) -> [T; N] {
         let mut out = core::mem::MaybeUninit::<[T; N]>::uninit();

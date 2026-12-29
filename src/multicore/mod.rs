@@ -3,7 +3,7 @@
 //! Enabled by the `multicore` feature. The model's `predict()` is a sequential
 //! layer chain, but each heavy layer's output is embarrassingly parallel over
 //! output pixels, so we split a layer's **output rows** across the two cores and
-//! join with a barrier before the next layer (see `docs/ESP32_S3_MULTICORE.md`).
+//! join with a barrier before the next layer.
 //!
 //! ## Design (no heap, no RTOS, load/store atomics only)
 //! The firmware starts the APP core (core 1) into [`worker_loop`]; core 0 runs

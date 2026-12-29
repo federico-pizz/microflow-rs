@@ -35,8 +35,7 @@ buffer-reuse = ["microflow-macros/buffer-reuse"]
 # stays byte-unchanged. The firmware owns CPU_CTRL + the app-core stack and
 # starts the second core into `multicore::worker_loop`; microflow provides the
 # no-heap barrier / row-dispatch primitive. Pairs with `buffer-reuse`, which
-# frees the stack the second core's output band needs. See
-# docs/ESP32_S3_MULTICORE.md.
+# frees the stack the second core's output band needs.
 multicore = []
 # Per-layer latency profiling (diagnostic, off by default). Each in-place op
 # records its wall-clock duration into `microflow::profile`; the host/firmware
